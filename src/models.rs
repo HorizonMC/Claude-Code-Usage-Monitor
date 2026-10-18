@@ -20,4 +20,6 @@ pub struct AppUsageData {
     pub codex: Option<UsageData>,
     pub antigravity: Option<UsageData>,
     pub kimi: Option<UsageData>,
+    /// Grok Bot (Cursor plan) included usage; only `weekly` is populated.
+    pub grok: Option<UsageData>,
 }

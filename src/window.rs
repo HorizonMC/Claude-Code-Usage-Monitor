@@ -75,11 +75,15 @@ struct AppState {
     kimi_session_text: String,
     kimi_weekly_percent: f64,
     kimi_weekly_text: String,
+    /// Grok Bot (Cursor plan) included usage for the current billing cycle.
+    grok_percent: f64,
+    grok_text: String,
     show_claude_code: bool,
     show_fable: bool,
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
     /// Show CPU / RAM / commit / disk / network next to the usage bars.
     show_system: bool,
 
@@ -174,6 +178,7 @@ const IDM_MODEL_CLAUDE_CODE: u16 = 60;
 const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_MODEL_KIMI: u16 = 63;
+const IDM_MODEL_GROK: u16 = 64;
 const IDM_SHOW_SYSTEM: u16 = 70;
 
 /// Refresh interval for the local system stats block.
@@ -405,6 +410,8 @@ struct SettingsFile {
     show_antigravity: bool,
     #[serde(default = "default_show_kimi")]
     show_kimi: bool,
+    #[serde(default = "default_show_grok")]
+    show_grok: bool,
     #[serde(default = "default_show_system")]
     show_system: bool,
 }
@@ -423,6 +430,7 @@ impl Default for SettingsFile {
             show_codex: false,
             show_antigravity: false,
             show_kimi: false,
+            show_grok: default_show_grok(),
             show_system: true,
         }
     }
@@ -430,6 +438,12 @@ impl Default for SettingsFile {
 
 fn default_show_kimi() -> bool {
     false
+}
+
+/// Grok reads the cursor-agent login of this Windows user, so by default only
+/// the main (unnamed) instance shows it; named profiles opt in via the menu.
+fn default_show_grok() -> bool {
+    profile().is_none()
 }
 
 fn default_show_system() -> bool {
@@ -472,6 +486,7 @@ fn load_settings() -> SettingsFile {
                 show_codex: false,
                 show_antigravity: false,
                 show_kimi: false,
+                show_grok: false,
                 show_system: true,
                 ..SettingsFile::default()
             }
@@ -483,6 +498,7 @@ fn load_settings() -> SettingsFile {
         && !settings.show_codex
         && !settings.show_antigravity
         && !settings.show_kimi
+        && !settings.show_grok
         && !settings.show_system
     {
         settings.show_claude_code = true;
@@ -517,6 +533,7 @@ fn save_state_settings() {
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
             show_kimi: s.show_kimi,
+            show_grok: s.show_grok,
             show_system: s.show_system,
         });
     }
@@ -839,6 +856,12 @@ fn refresh_usage_texts(state: &mut AppState) {
     } else if state.show_kimi {
         state.kimi_session_text = "!".to_string();
         state.kimi_weekly_text = "!".to_string();
+    }
+
+    if let Some(grok) = data.grok.as_ref() {
+        state.grok_text = poller::format_line(&grok.weekly, strings);
+    } else if state.show_grok {
+        state.grok_text = "!".to_string();
     }
 }
 
@@ -1248,6 +1271,8 @@ const PROVIDER_GAP: i32 = 10;
 const BAR_LABEL_SHORT_W: i32 = 20;
 const BAR_LABEL_LONG_W: i32 = 33;
 const CLAUDE_BAR_LABELS: [&str; 3] = ["5h", "Wk", "Fable"];
+/// Grok has no logo mask: the bar label names the provider instead.
+const GROK_BAR_LABEL: &str = "Grok";
 
 const LOGO_MASK_SIZE: usize = 64;
 static CLAUDE_LOGO_MASK: &[u8] = include_bytes!("logo_masks/claude.alpha");
@@ -1354,6 +1379,11 @@ fn provider_section_width(labels: &[&str]) -> i32 {
         + sc(MODEL_RIGHT_MARGIN) * (labels.len() as i32 - 1).max(0)
 }
 
+/// A provider section drawn without a logo (see `draw_provider_section`).
+fn unbranded_section_width(labels: &[&str]) -> i32 {
+    provider_section_width(labels) - sc(LOGO_SIZE) - sc(LOGO_RIGHT_MARGIN)
+}
+
 /// Row 1 holds the first visible provider's labeled bars; row 2 holds the
 /// remaining providers side by side. Width reserves every possible bar slot
 /// so it stays constant while data-dependent bars ("--") come and go.
@@ -1363,10 +1393,17 @@ fn total_widget_width_for_flags(
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
     show_system: bool,
 ) -> i32 {
-    let providers =
-        provider_rows_width(show_claude_code, show_fable, show_codex, show_antigravity, show_kimi);
+    let providers = provider_rows_width(
+        show_claude_code,
+        show_fable,
+        show_codex,
+        show_antigravity,
+        show_kimi,
+        show_grok,
+    );
     let system = if show_system {
         system_section_width(system_disk_count(), providers > 0)
     } else {
@@ -1382,6 +1419,7 @@ fn provider_rows_width(
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
 ) -> i32 {
     let claude_labels: &[&str] = if show_fable {
         &CLAUDE_BAR_LABELS
@@ -1395,6 +1433,9 @@ fn provider_rows_width(
     if show_codex {
         // Codex only shows Wk on most plans (no 5h quota), so reserve one slot.
         sections.push(provider_section_width(&[CLAUDE_BAR_LABELS[1]]));
+    }
+    if show_grok {
+        sections.push(unbranded_section_width(&[GROK_BAR_LABEL]));
     }
     if show_antigravity {
         sections.push(provider_section_width(&CLAUDE_BAR_LABELS[..2]));
@@ -1422,6 +1463,7 @@ fn total_widget_width_for_state(state: &AppState) -> i32 {
         state.show_codex,
         state.show_antigravity,
         state.show_kimi,
+        state.show_grok,
         state.show_system,
     )
 }
@@ -1431,7 +1473,9 @@ fn total_widget_width() -> i32 {
     state
         .as_ref()
         .map(total_widget_width_for_state)
-        .unwrap_or_else(|| total_widget_width_for_flags(true, true, false, false, false, true))
+        .unwrap_or_else(|| {
+            total_widget_width_for_flags(true, true, false, false, false, false, true)
+        })
 }
 
 fn claude_accent_color() -> Color {
@@ -1488,6 +1532,18 @@ fn antigravity_usage_text_color(is_dark: bool) -> Color {
 
 fn kimi_usage_text_color(_is_dark: bool) -> Color {
     Color::from_hex("#FF6482")
+}
+
+fn grok_accent_color(is_dark: bool) -> Color {
+    if is_dark {
+        Color::from_hex("#9AA8FF")
+    } else {
+        Color::from_hex("#4353C8")
+    }
+}
+
+fn grok_usage_text_color(is_dark: bool) -> Color {
+    grok_accent_color(is_dark)
 }
 
 pub fn run() {
@@ -1585,6 +1641,7 @@ pub fn run() {
             settings.show_codex,
             settings.show_antigravity,
             settings.show_kimi,
+            settings.show_grok,
             settings.show_system,
         );
         let hwnd = CreateWindowExW(
@@ -1655,11 +1712,14 @@ pub fn run() {
                 kimi_session_text: "--".to_string(),
                 kimi_weekly_percent: 0.0,
                 kimi_weekly_text: "--".to_string(),
+                grok_percent: 0.0,
+                grok_text: "--".to_string(),
                 show_claude_code: settings.show_claude_code,
                 show_fable: settings.show_fable,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
                 show_kimi: settings.show_kimi,
+                show_grok: settings.show_grok,
                 show_system: settings.show_system,
                 data: None,
                 poll_interval_ms: settings.poll_interval_ms,
@@ -1720,7 +1780,8 @@ pub fn run() {
         let has_providers = settings.show_claude_code
             || settings.show_codex
             || settings.show_antigravity
-            || settings.show_kimi;
+            || settings.show_kimi
+            || settings.show_grok;
         let initial_poll_ms = {
             let state = lock_state();
             state
@@ -1811,11 +1872,14 @@ fn render_layered() {
         kimi_session_text,
         kimi_weekly_pct,
         kimi_weekly_text,
+        grok_pct,
+        grok_text,
         show_claude_code,
         show_fable,
         show_codex,
         show_antigravity,
         show_kimi,
+        show_grok,
         show_system,
     ) = {
         let state = lock_state();
@@ -1843,11 +1907,14 @@ fn render_layered() {
                 s.kimi_session_text.clone(),
                 s.kimi_weekly_percent,
                 s.kimi_weekly_text.clone(),
+                s.grok_percent,
+                s.grok_text.clone(),
                 s.show_claude_code,
                 s.show_fable,
                 s.show_codex,
                 s.show_antigravity,
                 s.show_kimi,
+                s.show_grok,
                 s.show_system,
             ),
             None => return,
@@ -1953,11 +2020,14 @@ fn render_layered() {
             &kimi_session_text,
             kimi_weekly_pct,
             &kimi_weekly_text,
+            grok_pct,
+            &grok_text,
             show_claude_code,
             show_fable,
             show_codex,
             show_antigravity,
             show_kimi,
+            show_grok,
             &codex_accent,
             &antigravity_accent,
             &kimi_accent,
@@ -2040,11 +2110,14 @@ fn paint_content(
     kimi_session_text: &str,
     kimi_weekly_pct: f64,
     kimi_weekly_text: &str,
+    grok_pct: f64,
+    grok_text: &str,
     show_claude_code: bool,
     show_fable: bool,
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
     codex_accent: &Color,
     antigravity_accent: &Color,
     kimi_accent: &Color,
@@ -2126,8 +2199,11 @@ fn paint_content(
         );
         let old_font = SelectObject(hdc, font);
 
-        let visible_providers =
-            show_claude_code as i32 + show_codex as i32 + show_antigravity as i32 + show_kimi as i32;
+        let visible_providers = show_claude_code as i32
+            + show_codex as i32
+            + show_antigravity as i32
+            + show_kimi as i32
+            + show_grok as i32;
         let use_model_text_colors = visible_providers > 1 || (show_claude_code && show_fable);
         let claude_value_color = if use_model_text_colors {
             claude_usage_text_color(is_dark)
@@ -2146,6 +2222,12 @@ fn paint_content(
         };
         let kimi_value_color = if use_model_text_colors {
             kimi_usage_text_color(is_dark)
+        } else {
+            *text_color
+        };
+        let grok_accent = grok_accent_color(is_dark);
+        let grok_value_color = if use_model_text_colors {
+            grok_usage_text_color(is_dark)
         } else {
             *text_color
         };
@@ -2211,6 +2293,22 @@ fn paint_content(
                 mask: CODEX_LOGO_MASK,
                 tint: *codex_accent,
                 bars,
+                order: 2,
+                gap: sc(PROVIDER_GAP),
+            });
+        }
+        if show_grok {
+            // Same order as Codex: the stable sort keeps Grok right after it.
+            sections.push(ProviderSection {
+                mask: &[],
+                tint: grok_accent,
+                bars: vec![ProviderBar {
+                    label: GROK_BAR_LABEL,
+                    percent: grok_pct,
+                    text: grok_text,
+                    accent: grok_accent,
+                    value_color: grok_value_color,
+                }],
                 order: 2,
                 gap: sc(PROVIDER_GAP),
             });
@@ -2306,6 +2404,7 @@ fn paint_content(
                     show_codex,
                     show_antigravity,
                     show_kimi,
+                    show_grok,
                 );
                 let mut wide: Vec<u16> = nick.encode_utf16().collect();
                 let mut rect = RECT {
@@ -2333,6 +2432,7 @@ fn paint_content(
                 show_codex,
                 show_antigravity,
                 show_kimi,
+                show_grok,
             );
             let sys_x = if providers_w > 0 {
                 let divider_x = content_x + providers_w + sc(SYSTEM_GAP);
@@ -2508,15 +2608,23 @@ fn do_poll(send_hwnd: SendHwnd) {
     let _in_flight = PollInFlightGuard;
 
     let hwnd = send_hwnd.to_hwnd();
-    let (show_claude_code, show_codex, show_antigravity, show_kimi) = {
+    let (show_claude_code, show_codex, show_antigravity, show_kimi, show_grok) = {
         let state = lock_state();
         state
             .as_ref()
-            .map(|s| (s.show_claude_code, s.show_codex, s.show_antigravity, s.show_kimi))
-            .unwrap_or((true, false, false, false))
+            .map(|s| {
+                (
+                    s.show_claude_code,
+                    s.show_codex,
+                    s.show_antigravity,
+                    s.show_kimi,
+                    s.show_grok,
+                )
+            })
+            .unwrap_or((true, false, false, false, false))
     };
 
-    match poller::poll(show_claude_code, show_codex, show_antigravity, show_kimi) {
+    match poller::poll(show_claude_code, show_codex, show_antigravity, show_kimi, show_grok) {
         Ok(data) => {
             let mut state = lock_state();
             if let Some(s) = state.as_mut() {
@@ -2554,6 +2662,11 @@ fn do_poll(send_hwnd: SendHwnd) {
                     s.kimi_session_percent = 0.0;
                     s.kimi_weekly_percent = 0.0;
                 }
+                if let Some(grok) = data.grok.as_ref() {
+                    s.grok_percent = grok.weekly.percentage;
+                } else if s.show_grok {
+                    s.grok_percent = 0.0;
+                }
                 // Stop fast-poll if reset data is now fresh
                 if !poller::app_is_past_reset(&data) {
                     s.reset_poll_attempts = 0;
@@ -2563,10 +2676,11 @@ fn do_poll(send_hwnd: SendHwnd) {
                 }
 
                 diagnose::log(format!(
-                    "poll ok: claude={}%, codex={}%, kimi={}%",
+                    "poll ok: claude={}%, codex={}%, kimi={}%, grok={}%",
                     data.claude_code.as_ref().map(|d| d.session.percentage).unwrap_or(-1.0),
                     data.codex.as_ref().map(|d| d.session.percentage).unwrap_or(-1.0),
                     data.kimi.as_ref().map(|d| d.session.percentage).unwrap_or(-1.0),
+                    data.grok.as_ref().map(|d| d.weekly.percentage).unwrap_or(-1.0),
                 ));
                 s.data = Some(data);
                 s.last_poll_ok = true;
@@ -2634,6 +2748,7 @@ fn do_poll(send_hwnd: SendHwnd) {
                             s.antigravity_weekly_text = "!".to_string();
                             s.kimi_session_text = "!".to_string();
                             s.kimi_weekly_text = "!".to_string();
+                            s.grok_text = "!".to_string();
                             s.retry_count = s.retry_count.saturating_add(1);
                             unsafe {
                                 let _ = KillTimer(hwnd, TIMER_POLL);
@@ -2656,6 +2771,7 @@ fn do_poll(send_hwnd: SendHwnd) {
                             s.antigravity_weekly_text = "...".to_string();
                             s.kimi_session_text = "...".to_string();
                             s.kimi_weekly_text = "...".to_string();
+                            s.grok_text = "...".to_string();
                             s.retry_count = s.retry_count.saturating_add(1);
                             let backoff = RETRY_BASE_MS.saturating_mul(
                                 1u32.checked_shl(s.retry_count - 1).unwrap_or(u32::MAX),
@@ -2764,6 +2880,9 @@ fn schedule_countdown_timer() {
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
         data.antigravity
+            .as_ref()
+            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
+        data.grok
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
     ];
@@ -3414,13 +3533,15 @@ unsafe extern "system" fn wnd_proc(
                 IDM_MODEL_CLAUDE_CODE
                 | IDM_MODEL_CODEX
                 | IDM_MODEL_ANTIGRAVITY
-                | IDM_MODEL_KIMI => {
+                | IDM_MODEL_KIMI
+                | IDM_MODEL_GROK => {
                     {
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
                             match id {
                                 IDM_MODEL_CLAUDE_CODE => {
                                     if s.show_codex || s.show_antigravity || s.show_kimi
+                                        || s.show_grok
                                         || !s.show_claude_code
                                     {
                                         s.show_claude_code = !s.show_claude_code;
@@ -3428,6 +3549,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 IDM_MODEL_CODEX => {
                                     if s.show_claude_code || s.show_antigravity || s.show_kimi
+                                        || s.show_grok
                                         || !s.show_codex
                                     {
                                         s.show_codex = !s.show_codex;
@@ -3435,6 +3557,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 IDM_MODEL_ANTIGRAVITY => {
                                     if s.show_claude_code || s.show_codex || s.show_kimi
+                                        || s.show_grok
                                         || !s.show_antigravity
                                     {
                                         s.show_antigravity = !s.show_antigravity;
@@ -3442,9 +3565,20 @@ unsafe extern "system" fn wnd_proc(
                                 }
                                 IDM_MODEL_KIMI => {
                                     if s.show_claude_code || s.show_codex || s.show_antigravity
+                                        || s.show_grok
                                         || !s.show_kimi
                                     {
                                         s.show_kimi = !s.show_kimi;
+                                    }
+                                }
+                                IDM_MODEL_GROK => {
+                                    if s.show_claude_code
+                                        || s.show_codex
+                                        || s.show_antigravity
+                                        || s.show_kimi
+                                        || !s.show_grok
+                                    {
+                                        s.show_grok = !s.show_grok;
                                     }
                                 }
                                 _ => {}
@@ -3457,6 +3591,7 @@ unsafe extern "system" fn wnd_proc(
                             s.antigravity_weekly_text = "...".to_string();
                             s.kimi_session_text = "...".to_string();
                             s.kimi_weekly_text = "...".to_string();
+                            s.grok_text = "...".to_string();
                         }
                     }
                     save_state_settings();
@@ -3476,7 +3611,8 @@ unsafe extern "system" fn wnd_proc(
                                 let has_providers = s.show_claude_code
                                     || s.show_codex
                                     || s.show_antigravity
-                                    || s.show_kimi;
+                                    || s.show_kimi
+                                    || s.show_grok;
                                 // Never leave the widget completely empty.
                                 if has_providers || !s.show_system {
                                     s.show_system = !s.show_system;
@@ -3580,6 +3716,7 @@ fn show_context_menu(hwnd: HWND) {
             show_codex,
             show_antigravity,
             show_kimi,
+            show_grok,
             show_system,
         ) = {
             let state = lock_state();
@@ -3596,6 +3733,7 @@ fn show_context_menu(hwnd: HWND) {
                     s.show_codex,
                     s.show_antigravity,
                     s.show_kimi,
+                    s.show_grok,
                     s.show_system,
                 ),
                 None => (
@@ -3607,6 +3745,7 @@ fn show_context_menu(hwnd: HWND) {
                     UpdateStatus::Idle,
                     true,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -3708,6 +3847,20 @@ fn show_context_menu(hwnd: HWND) {
             kimi_flags,
             IDM_MODEL_KIMI as usize,
             PCWSTR::from_raw(kimi_model.as_ptr()),
+        );
+
+        // Brand name, identical in every language.
+        let grok_model = native_interop::wide_str("Grok");
+        let grok_flags = if show_grok {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            models_menu,
+            grok_flags,
+            IDM_MODEL_GROK as usize,
+            PCWSTR::from_raw(grok_model.as_ptr()),
         );
 
         let models_label = native_interop::wide_str(strings.models);
@@ -3886,11 +4039,14 @@ fn paint(hdc: HDC, hwnd: HWND) {
         kimi_session_text,
         kimi_weekly_pct,
         kimi_weekly_text,
+        grok_pct,
+        grok_text,
         show_claude_code,
         show_fable,
         show_codex,
         show_antigravity,
         show_kimi,
+        show_grok,
         show_system,
     ) = {
         let state = lock_state();
@@ -3916,11 +4072,14 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.kimi_session_text.clone(),
                 s.kimi_weekly_percent,
                 s.kimi_weekly_text.clone(),
+                s.grok_percent,
+                s.grok_text.clone(),
                 s.show_claude_code,
                 s.show_fable,
                 s.show_codex,
                 s.show_antigravity,
                 s.show_kimi,
+                s.show_grok,
                 s.show_system,
             ),
             None => return,
@@ -3994,11 +4153,14 @@ fn paint(hdc: HDC, hwnd: HWND) {
             &kimi_session_text,
             kimi_weekly_pct,
             &kimi_weekly_text,
+            grok_pct,
+            &grok_text,
             show_claude_code,
             show_fable,
             show_codex,
             show_antigravity,
             show_kimi,
+            show_grok,
             &codex_accent,
             &antigravity_accent,
             &kimi_accent,
@@ -4044,8 +4206,11 @@ fn draw_provider_section(
     let seg_h = sc(SEGMENT_H);
     let mut cur = x;
     unsafe {
-        draw_logo(hdc, cur, y, sc(LOGO_SIZE), section.mask, &section.tint, bg);
-        cur += sc(LOGO_SIZE) + sc(LOGO_RIGHT_MARGIN);
+        // An empty mask means a text-labelled provider (Grok) with no logo.
+        if !section.mask.is_empty() {
+            draw_logo(hdc, cur, y, sc(LOGO_SIZE), section.mask, &section.tint, bg);
+            cur += sc(LOGO_SIZE) + sc(LOGO_RIGHT_MARGIN);
+        }
         for (i, bar) in section.bars.iter().enumerate() {
             if i > 0 {
                 cur += sc(MODEL_RIGHT_MARGIN);

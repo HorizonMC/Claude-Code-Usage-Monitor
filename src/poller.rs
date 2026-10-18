@@ -26,6 +26,12 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const KIMI_USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
+/// Same Connect RPC the `cursor-agent` CLI's `/usage` panel calls (unary, JSON).
+const GROK_USAGE_URL: &str =
+    "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
+/// Refresh the cursor-agent token through the CLI once it is this close to expiry
+/// (the CLI itself refreshes when under 5 minutes remain).
+const GROK_TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
 const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
 const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
@@ -136,6 +142,30 @@ struct KimiWindow {
     duration: u64,
 }
 
+/// `auth.json` written by the `cursor-agent` CLI (the Grok Bot plan's login).
+#[derive(Deserialize)]
+struct CursorAuthFile {
+    #[serde(rename = "accessToken", default)]
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorPeriodUsageResponse {
+    /// int64 epoch millis; proto JSON encodes it as a string.
+    #[serde(default)]
+    billing_cycle_end: Option<serde_json::Value>,
+    plan_usage: Option<CursorPlanUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorPlanUsage {
+    total_percent_used: Option<f64>,
+    included_spend: Option<f64>,
+    limit: Option<f64>,
+}
+
 #[derive(Deserialize)]
 struct AntigravityAuthFile {
     token: AntigravityTokenData,
@@ -229,16 +259,19 @@ pub fn poll(
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
 ) -> Result<AppUsageData, PollError> {
     poll_with(
         show_claude_code,
         show_codex,
         show_antigravity,
         show_kimi,
+        show_grok,
         poll_claude_code,
         poll_codex,
         poll_antigravity,
         poll_kimi,
+        poll_grok,
     )
 }
 
@@ -247,17 +280,20 @@ fn poll_with(
     show_codex: bool,
     show_antigravity: bool,
     show_kimi: bool,
+    show_grok: bool,
     mut poll_claude_code: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_codex: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_antigravity: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_kimi: impl FnMut() -> Result<UsageData, PollError>,
+    mut poll_grok: impl FnMut() -> Result<UsageData, PollError>,
 ) -> Result<AppUsageData, PollError> {
     let mut data = AppUsageData::default();
     let mut first_error = None;
     let active_provider_count = show_claude_code as u8
         + show_codex as u8
         + show_antigravity as u8
-        + show_kimi as u8;
+        + show_kimi as u8
+        + show_grok as u8;
 
     if show_claude_code {
         match poll_claude_code() {
@@ -307,10 +343,23 @@ fn poll_with(
         }
     }
 
+    if show_grok {
+        match poll_grok() {
+            Ok(grok) => data.grok = Some(grok),
+            Err(error) => {
+                if active_provider_count > 1 {
+                    diagnose::log(format!("Grok usage poll failed: {error:?}"));
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
     if data.claude_code.is_none()
         && data.codex.is_none()
         && data.antigravity.is_none()
         && data.kimi.is_none()
+        && data.grok.is_none()
     {
         Err(first_error.unwrap_or(PollError::RequestFailed))
     } else {
@@ -382,6 +431,37 @@ fn poll_kimi() -> Result<UsageData, PollError> {
             cli_refresh_kimi_token();
             let refreshed = read_kimi_credentials().ok_or(PollError::TokenExpired)?;
             fetch_kimi_usage(&refreshed.access_token)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Grok Bot's plan is a Cursor plan: read the `cursor-agent` CLI's own login and
+/// ask the same dashboard RPC its `/usage` panel uses. Token refresh is left to
+/// the CLI (like Codex/Kimi), which rewrites its auth.json.
+fn poll_grok() -> Result<UsageData, PollError> {
+    let token = match read_cursor_access_token() {
+        Some(token) => token,
+        None => {
+            diagnose::log("Grok usage poll failed: no cursor-agent credentials found");
+            return Err(PollError::NoCredentials);
+        }
+    };
+
+    let token = if jwt_expires_within(&token, GROK_TOKEN_REFRESH_MARGIN_SECS) {
+        diagnose::log("cursor-agent token expired or expiring soon; refreshing via CLI");
+        cli_refresh_cursor_token();
+        read_cursor_access_token().unwrap_or(token)
+    } else {
+        token
+    };
+
+    match fetch_grok_usage(&token) {
+        Ok(data) => Ok(data),
+        Err(PollError::AuthRequired) => {
+            cli_refresh_cursor_token();
+            let refreshed = read_cursor_access_token().ok_or(PollError::TokenExpired)?;
+            fetch_grok_usage(&refreshed)
         }
         Err(error) => Err(error),
     }
@@ -571,6 +651,46 @@ fn cli_refresh_kimi_token() {
     run_tree_with_timeout(&mut cmd, CLI_REFRESH_TIMEOUT, "Windows Kimi token refresh");
 }
 
+/// `cursor-agent status` makes an authenticated API call, which makes the CLI
+/// exchange its stored key for a fresh access token and persist it to auth.json.
+fn cli_refresh_cursor_token() {
+    if !cli_refresh_allowed(CliProvider::Cursor) {
+        return;
+    }
+    let agent_path = resolve_windows_cursor_agent_path();
+    let lower = agent_path.to_lowercase();
+    diagnose::log(format!(
+        "attempting cursor-agent token refresh via {agent_path}"
+    ));
+
+    let args: &[&str] = &["status"];
+
+    let mut cmd = if lower.ends_with(".cmd") {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/c").arg(&agent_path).args(args);
+        c
+    } else if lower.ends_with(".ps1") {
+        let mut c = Command::new("powershell.exe");
+        c.arg("-NoProfile")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(&agent_path)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(&agent_path);
+        c.args(args);
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    run_tree_with_timeout(&mut cmd, CLI_REFRESH_TIMEOUT, "cursor-agent token refresh");
+}
+
 /// Spawn a command and wait up to `timeout` for it to finish.
 /// Returns None if the process fails to start or exceeds the deadline.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
@@ -609,6 +729,7 @@ enum CliProvider {
     Claude,
     Codex,
     Kimi,
+    Cursor,
 }
 
 /// Rate-limit CLI refresh attempts per provider. Returns `false` (and logs)
@@ -803,6 +924,23 @@ fn resolve_windows_codex_path() -> String {
 fn resolve_windows_kimi_path() -> String {
     static CACHE: OnceLock<String> = OnceLock::new();
     resolve_cli_path(&CACHE, &["kimi.exe", "kimi.cmd", "kimi"], "kimi.exe")
+}
+
+/// The cursor-agent installer puts its launcher in %LOCALAPPDATA%\cursor-agent;
+/// use that directly, else search PATH like the other CLIs.
+fn resolve_windows_cursor_agent_path() -> String {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    if let Some(local) = dirs::data_local_dir() {
+        let launcher = local.join("cursor-agent").join("cursor-agent.cmd");
+        if launcher.is_file() {
+            return launcher.to_string_lossy().into_owned();
+        }
+    }
+    resolve_cli_path(
+        &CACHE,
+        &["cursor-agent.cmd", "cursor-agent"],
+        "cursor-agent.cmd",
+    )
 }
 
 /// Result of [`claude_account_email_cached`].
@@ -1286,6 +1424,76 @@ fn fetch_kimi_usage(token: &str) -> Result<UsageData, PollError> {
     };
 
     kimi_usage_from_response(response).ok_or(PollError::RequestFailed)
+}
+
+fn fetch_grok_usage(token: &str) -> Result<UsageData, PollError> {
+    let agent = build_agent()?;
+
+    let resp = match agent
+        .post(GROK_USAGE_URL)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .set("Connect-Protocol-Version", "1")
+        .set("x-cursor-client-type", "cli")
+        .send_string("{}")
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, _)) if code == 401 || code == 403 => {
+            diagnose::log(format!(
+                "Grok usage endpoint returned auth error status {code}; refresh required"
+            ));
+            return Err(PollError::AuthRequired);
+        }
+        Err(error) => {
+            diagnose::log_error("Grok usage endpoint request failed", error);
+            return Err(PollError::RequestFailed);
+        }
+    };
+
+    let response: CursorPeriodUsageResponse = match resp.into_json() {
+        Ok(response) => response,
+        Err(error) => {
+            diagnose::log_error("unable to parse Grok usage response", error);
+            return Err(PollError::RequestFailed);
+        }
+    };
+
+    let data = grok_usage_from_response(response);
+    if data.is_none() {
+        diagnose::log("Grok usage response has no planUsage (plan not supported)");
+    }
+    data.ok_or(PollError::RequestFailed)
+}
+
+/// Included-usage percent of the current billing cycle, stored in `weekly`
+/// (the cycle is weekly on the Grok Bot plan). Mirrors the CLI: prefer
+/// totalPercentUsed, else includedSpend / limit.
+fn grok_usage_from_response(response: CursorPeriodUsageResponse) -> Option<UsageData> {
+    let plan = response.plan_usage?;
+    let percentage = match plan.total_percent_used {
+        Some(percent) => percent,
+        None => match (plan.included_spend, plan.limit) {
+            (Some(used), Some(limit)) if limit > 0.0 => used / limit * 100.0,
+            _ => 0.0,
+        },
+    };
+    let resets_at = response
+        .billing_cycle_end
+        .as_ref()
+        .and_then(|value| match value {
+            serde_json::Value::String(s) => s.parse::<i64>().ok(),
+            other => other.as_i64(),
+        })
+        .filter(|millis| *millis > 0)
+        .and_then(|millis| unix_to_system_time(Some(millis / 1000)));
+
+    Some(UsageData {
+        weekly: UsageSection {
+            percentage: percentage.clamp(0.0, 100.0),
+            resets_at,
+        },
+        ..UsageData::default()
+    })
 }
 
 fn kimi_usage_from_response(response: KimiUsageResponse) -> Option<UsageData> {
@@ -1775,6 +1983,71 @@ fn read_kimi_credentials() -> Option<KimiAuthFile> {
     }
 }
 
+fn cursor_auth_path() -> Option<PathBuf> {
+    // Same location the CLI uses on Windows: %APPDATA%\Cursor\auth.json.
+    let roaming = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)?;
+    Some(roaming.join("Cursor").join("auth.json"))
+}
+
+fn read_cursor_access_token() -> Option<String> {
+    let path = cursor_auth_path()?;
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) => {
+            diagnose::log_error(
+                &format!("unable to read cursor-agent credentials at {}", path.display()),
+                error,
+            );
+            return None;
+        }
+    };
+    let auth: CursorAuthFile = serde_json::from_str(&content).ok()?;
+    auth.access_token.filter(|token| !token.is_empty())
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for c in input.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// True when a JWT's `exp` claim is less than `margin_secs` away (or past).
+/// Tokens without a readable `exp` are treated as valid; a 401 still triggers refresh.
+fn jwt_expires_within(token: &str, margin_secs: i64) -> bool {
+    let exp = token
+        .split('.')
+        .nth(1)
+        .and_then(base64url_decode)
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|claims| claims["exp"].as_i64());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    matches!(exp, Some(exp) if exp - now < margin_secs)
+}
+
 fn read_windows_generic_credential(target: &str) -> Option<String> {
     const CRED_TYPE_GENERIC: u32 = 1;
 
@@ -2116,6 +2389,7 @@ pub fn app_is_past_reset(data: &AppUsageData) -> bool {
         || data.codex.as_ref().is_some_and(is_past_reset)
         || data.antigravity.as_ref().is_some_and(is_past_reset)
         || data.kimi.as_ref().is_some_and(is_past_reset)
+        || data.grok.as_ref().is_some_and(is_past_reset)
 }
 
 #[cfg(test)]
@@ -2188,10 +2462,12 @@ mod tests {
             true,
             false,
             false,
+            false,
             || Err(PollError::AuthRequired),
             || Ok(usage_with_session_percent(42.0)),
             || unreachable!("antigravity is disabled"),
             || unreachable!("kimi is disabled"),
+            || unreachable!("grok is disabled"),
         )
         .expect("codex data should keep the poll successful");
 
@@ -2206,10 +2482,12 @@ mod tests {
             true,
             false,
             false,
+            false,
             || Ok(usage_with_session_percent(64.0)),
             || Err(PollError::RequestFailed),
             || unreachable!("antigravity is disabled"),
             || unreachable!("kimi is disabled"),
+            || unreachable!("grok is disabled"),
         )
         .expect("claude data should keep the poll successful");
 
@@ -2224,9 +2502,11 @@ mod tests {
             true,
             true,
             true,
+            true,
             || Err(PollError::AuthRequired),
             || Err(PollError::RequestFailed),
             || Err(PollError::NoCredentials),
+            || Err(PollError::RequestFailed),
             || Err(PollError::RequestFailed),
         )
         .expect_err("all-provider failure should return an error");
@@ -2241,15 +2521,77 @@ mod tests {
             true,
             true,
             false,
+            false,
             || unreachable!("claude code is disabled"),
             || Ok(usage_with_session_percent(42.0)),
             || Err(PollError::NoCredentials),
             || unreachable!("kimi is disabled"),
+            || unreachable!("grok is disabled"),
         )
         .expect("codex data should keep the poll successful");
 
         assert!(data.antigravity.is_none());
         assert_eq!(data.codex.unwrap().session.percentage, 42.0);
+    }
+
+    #[test]
+    fn grok_failure_does_not_block_claude_when_both_are_enabled() {
+        let data = poll_with(
+            true,
+            false,
+            false,
+            false,
+            true,
+            || Ok(usage_with_session_percent(64.0)),
+            || unreachable!("codex is disabled"),
+            || unreachable!("antigravity is disabled"),
+            || unreachable!("kimi is disabled"),
+            || Err(PollError::AuthRequired),
+        )
+        .expect("claude data should keep the poll successful");
+
+        assert_eq!(data.claude_code.unwrap().session.percentage, 64.0);
+        assert!(data.grok.is_none());
+    }
+
+    #[test]
+    fn grok_usage_maps_included_percent_and_cycle_end() {
+        let response: CursorPeriodUsageResponse = serde_json::from_str(
+            r#"{
+                "billingCycleStart": "1792253791161",
+                "billingCycleEnd": "1792858591161",
+                "planUsage": {
+                    "autoPercentUsed": 4.615384615384615,
+                    "apiPercentUsed": 0,
+                    "totalPercentUsed": 4.615384615384615
+                },
+                "spendLimitUsage": { "limitType": "user" },
+                "enabled": true
+            }"#,
+        )
+        .expect("usage response should deserialize");
+
+        let usage = grok_usage_from_response(response).expect("plan usage should map");
+        assert!((usage.weekly.percentage - 4.615384615384615).abs() < 1e-9);
+        assert_eq!(
+            usage.weekly.resets_at,
+            unix_to_system_time(Some(1_792_858_591))
+        );
+    }
+
+    #[test]
+    fn grok_usage_without_plan_usage_is_unavailable() {
+        let response: CursorPeriodUsageResponse =
+            serde_json::from_str(r#"{"billingCycleEnd":"0"}"#).unwrap();
+        assert!(grok_usage_from_response(response).is_none());
+    }
+
+    #[test]
+    fn jwt_expiry_check_reads_exp_claim() {
+        // {"exp":1} and {"exp":4102444800} (2100-01-01), unsigned test tokens.
+        assert!(jwt_expires_within("x.eyJleHAiOjF9.y", 300));
+        assert!(!jwt_expires_within("x.eyJleHAiOjQxMDI0NDQ4MDB9.y", 300));
+        assert!(!jwt_expires_within("not-a-jwt", 300));
     }
 
     #[test]
