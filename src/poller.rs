@@ -805,11 +805,23 @@ fn resolve_windows_kimi_path() -> String {
     resolve_cli_path(&CACHE, &["kimi.exe", "kimi.cmd", "kimi"], "kimi.exe")
 }
 
+/// Result of [`claude_account_email_cached`].
+pub enum ProfileEmail {
+    /// The token's owner, as reported by the profile API.
+    Known(String),
+    /// First lookup still in flight; `on_change` fires when it lands.
+    Pending,
+    /// No token, or the lookup failed before ever succeeding.
+    Unavailable,
+}
+
 /// Email of the account that owns this instance's Claude OAuth token, from the
 /// profile API (.claude.json's oauthAccount can describe a different login than
 /// the token in use). Never blocks: returns the last known email and refreshes
 /// in the background hourly, when the token changes, or 5 min after a failure.
-pub fn claude_account_email_cached() -> Option<String> {
+/// `on_change` runs on the background thread whenever the email changes, so the
+/// caller can repaint instead of waiting for the next usage poll.
+pub fn claude_account_email_cached(on_change: fn()) -> ProfileEmail {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::Instant;
@@ -822,9 +834,17 @@ pub fn claude_account_email_cached() -> Option<String> {
     static PROFILE: Mutex<Option<Profile>> = Mutex::new(None);
     static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-    let token = read_windows_credentials()?.access_token;
-    let guard = PROFILE.lock().ok()?;
-    let email = guard.as_ref().and_then(|p| p.email.clone());
+    let Some(token) = read_windows_credentials().map(|c| c.access_token) else {
+        return ProfileEmail::Unavailable;
+    };
+    let Ok(guard) = PROFILE.lock() else {
+        return ProfileEmail::Unavailable;
+    };
+    let result = match guard.as_ref() {
+        None => ProfileEmail::Pending,
+        Some(Profile { email: Some(email), .. }) => ProfileEmail::Known(email.clone()),
+        Some(_) => ProfileEmail::Unavailable,
+    };
     let stale = match guard.as_ref() {
         None => true,
         Some(p) => {
@@ -837,19 +857,25 @@ pub fn claude_account_email_cached() -> Option<String> {
     if stale && !IN_FLIGHT.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || {
             let fetched = fetch_claude_profile_email(&token);
+            let mut changed = false;
             if let Ok(mut guard) = PROFILE.lock() {
                 let previous = guard.as_ref().and_then(|p| p.email.clone());
+                let email = fetched.clone().or(previous.clone());
+                changed = guard.is_none() || email != previous;
                 *guard = Some(Profile {
                     ok: fetched.is_some(),
-                    email: fetched.or(previous),
+                    email,
                     token,
                     checked: Instant::now(),
                 });
             }
             IN_FLIGHT.store(false, Ordering::SeqCst);
+            if changed {
+                on_change();
+            }
         });
     }
-    email
+    result
 }
 
 fn fetch_claude_profile_email(token: &str) -> Option<String> {

@@ -2364,12 +2364,25 @@ const CLAUDE_MAIN_ACCOUNT: &str = "artroninnovative@gmail.com";
 /// Nickname of the Claude account logged in on this machine ("artron" for the
 /// main account, else the email's first word: sarocha.pao@gmail.com -> sarocha).
 /// Prefers the token's owner from the profile API; falls back to .claude.json
-/// (which can be stale). Re-checks at most once a minute; honours CLAUDE_CONFIG_DIR.
+/// (which can be stale) only when the API is unavailable, and shows nothing while
+/// the first lookup is in flight. Re-checks at most once a minute; honours CLAUDE_CONFIG_DIR.
+static NICK_CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+
+/// Profile lookup landed with a different email: drop the cached nick and repaint now.
+fn on_claude_profile_changed() {
+    if let Ok(mut cache) = NICK_CACHE.lock() {
+        *cache = None;
+    }
+    let hwnd = lock_state().as_ref().map(|s| s.hwnd);
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = PostMessageW(hwnd.to_hwnd(), WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn claude_account_nick() -> Option<String> {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().ok()?;
+    let mut cache = NICK_CACHE.lock().ok()?;
     if let Some((at, nick)) = cache.as_ref() {
         if at.elapsed() < Duration::from_secs(60) {
             return nick.clone();
@@ -2379,13 +2392,16 @@ fn claude_account_nick() -> Option<String> {
         Some(dir) => std::path::PathBuf::from(dir).join(".claude.json"),
         None => dirs::home_dir()?.join(".claude.json"),
     };
-    let nick = crate::poller::claude_account_email_cached()
-        .or_else(|| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(str::to_string))
-        })
+    let email = match crate::poller::claude_account_email_cached(on_claude_profile_changed) {
+        crate::poller::ProfileEmail::Known(email) => Some(email),
+        // Don't cache: the callback repaints as soon as the lookup lands.
+        crate::poller::ProfileEmail::Pending => return None,
+        crate::poller::ProfileEmail::Unavailable => std::fs::read_to_string(path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
+            .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(str::to_string)),
+    };
+    let nick = email
         .map(|email| {
             if email == CLAUDE_MAIN_ACCOUNT {
                 "artron".to_string()
