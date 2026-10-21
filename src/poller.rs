@@ -2,6 +2,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -32,6 +33,15 @@ const GROK_USAGE_URL: &str =
 /// Refresh the cursor-agent token through the CLI once it is this close to expiry
 /// (the CLI itself refreshes when under 5 minutes remain).
 const GROK_TOKEN_REFRESH_MARGIN_SECS: i64 = 300;
+/// Pause before each retry of a failed Grok usage request (so up to 3 attempts).
+const GROK_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(2), Duration::from_secs(5)];
+const GROK_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const GROK_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// Keep showing the last good Grok value this long after polls start failing.
+const GROK_STALE_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+/// Always-on Grok failure log next to the exe (never contains tokens or headers).
+const GROK_POLL_LOG_NAME: &str = "grok-poll.log";
+const GROK_POLL_LOG_MAX_BYTES: u64 = 200 * 1024;
 const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
 const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
     "https://daily-cloudcode-pa.googleapis.com",
@@ -49,6 +59,70 @@ pub enum PollError {
     TokenExpired,
     RequestFailed,
 }
+
+/// A Grok poll as the widget should show it.
+#[derive(Clone, Debug)]
+pub enum GrokOutcome {
+    Fresh(UsageData),
+    /// The latest poll failed; this is the last good value (younger than GROK_STALE_MAX).
+    Stale(UsageData),
+    /// The endpoint answered but reports no planUsage for this account.
+    Unavailable,
+}
+
+/// Why one Grok usage request failed. Only status codes and error kinds; never
+/// tokens, headers or response bodies.
+#[derive(Clone, Debug, PartialEq)]
+enum GrokFetchError {
+    NoCredentials,
+    Auth(u16),
+    /// Non-auth HTTP status plus the Connect error code, if the body had one.
+    Status(u16, Option<String>),
+    Transport(String),
+    Parse(String),
+    NoPlanUsage,
+}
+
+impl GrokFetchError {
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Status(..) | Self::Transport(_) | Self::Parse(_))
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::NoCredentials => {
+                "no-credentials (cursor-agent auth.json missing/unreadable)".to_string()
+            }
+            Self::Auth(code) => format!("auth status={code}"),
+            Self::Status(code, Some(connect_code)) => {
+                format!("http status={code} code={connect_code}")
+            }
+            Self::Status(code, None) => format!("http status={code}"),
+            Self::Transport(detail) => format!("transport {detail}"),
+            Self::Parse(detail) => format!("parse {detail}"),
+            Self::NoPlanUsage => "no-plan-usage (response has no planUsage)".to_string(),
+        }
+    }
+
+    fn poll_error(&self) -> PollError {
+        match self {
+            Self::NoCredentials => PollError::NoCredentials,
+            Self::Auth(_) => PollError::AuthRequired,
+            _ => PollError::RequestFailed,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GrokCache {
+    last_good: Option<(UsageData, Instant)>,
+    failing: bool,
+}
+
+static GROK_CACHE: Mutex<GrokCache> = Mutex::new(GrokCache {
+    last_good: None,
+    failing: false,
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialWatchMode {
@@ -285,7 +359,7 @@ fn poll_with(
     mut poll_codex: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_antigravity: impl FnMut() -> Result<UsageData, PollError>,
     mut poll_kimi: impl FnMut() -> Result<UsageData, PollError>,
-    mut poll_grok: impl FnMut() -> Result<UsageData, PollError>,
+    mut poll_grok: impl FnMut() -> Result<GrokOutcome, PollError>,
 ) -> Result<AppUsageData, PollError> {
     let mut data = AppUsageData::default();
     let mut first_error = None;
@@ -345,7 +419,12 @@ fn poll_with(
 
     if show_grok {
         match poll_grok() {
-            Ok(grok) => data.grok = Some(grok),
+            Ok(GrokOutcome::Fresh(grok)) => data.grok = Some(grok),
+            Ok(GrokOutcome::Stale(grok)) => {
+                data.grok = Some(grok);
+                data.grok_stale = true;
+            }
+            Ok(GrokOutcome::Unavailable) => data.grok_unavailable = true,
             Err(error) => {
                 if active_provider_count > 1 {
                     diagnose::log(format!("Grok usage poll failed: {error:?}"));
@@ -360,6 +439,7 @@ fn poll_with(
         && data.antigravity.is_none()
         && data.kimi.is_none()
         && data.grok.is_none()
+        && !data.grok_unavailable
     {
         Err(first_error.unwrap_or(PollError::RequestFailed))
     } else {
@@ -438,13 +518,92 @@ fn poll_kimi() -> Result<UsageData, PollError> {
 
 /// Grok Bot's plan is a Cursor plan: read the `cursor-agent` CLI's own login and
 /// ask the same dashboard RPC its `/usage` panel uses. Token refresh is left to
-/// the CLI (like Codex/Kimi), which rewrites its auth.json.
-fn poll_grok() -> Result<UsageData, PollError> {
+/// the CLI (like Codex/Kimi), which rewrites its auth.json. Transient failures
+/// are retried, then the last good value is served (marked stale) for up to
+/// GROK_STALE_MAX so a single bad poll doesn't turn the slot into "!".
+fn poll_grok() -> Result<GrokOutcome, PollError> {
+    let result = fetch_grok_with_retries();
+    let mut cache = GROK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let was_failing = cache.failing;
+    let outcome = grok_outcome(&mut cache, result.clone(), Instant::now());
+    cache.failing = result.is_err();
+
+    match (&result, &outcome) {
+        (Ok(_), _) if was_failing => grok_poll_log("recovered: usage poll ok"),
+        (Ok(_), _) => {}
+        (Err(error), Ok(GrokOutcome::Stale(_))) => {
+            let age_mins = cache
+                .last_good
+                .as_ref()
+                .map(|(_, at)| at.elapsed().as_secs() / 60)
+                .unwrap_or(0);
+            grok_poll_log(&format!(
+                "poll failed: {}; showing last good value ({age_mins}m old)",
+                error.describe()
+            ));
+        }
+        (Err(error), Ok(_)) => {
+            grok_poll_log(&format!("poll failed: {}; showing n/a", error.describe()))
+        }
+        (Err(error), Err(_)) => grok_poll_log(&format!(
+            "poll failed: {}; no recent good value, showing error",
+            error.describe()
+        )),
+    }
+    outcome
+}
+
+/// Decide what the Grok slot shows given this poll's result and the cache of
+/// the last good value (updated on success).
+fn grok_outcome(
+    cache: &mut GrokCache,
+    result: Result<UsageData, GrokFetchError>,
+    now: Instant,
+) -> Result<GrokOutcome, PollError> {
+    match result {
+        Ok(data) => {
+            cache.last_good = Some((data.clone(), now));
+            Ok(GrokOutcome::Fresh(data))
+        }
+        Err(error) => {
+            let recent = cache
+                .last_good
+                .as_ref()
+                .filter(|(_, at)| now.saturating_duration_since(*at) <= GROK_STALE_MAX)
+                .map(|(data, _)| data.clone());
+            match (recent, error) {
+                (Some(data), _) => Ok(GrokOutcome::Stale(data)),
+                (None, GrokFetchError::NoPlanUsage) => Ok(GrokOutcome::Unavailable),
+                (None, error) => Err(error.poll_error()),
+            }
+        }
+    }
+}
+
+fn fetch_grok_with_retries() -> Result<UsageData, GrokFetchError> {
+    let mut attempt = 0;
+    loop {
+        match poll_grok_once() {
+            Err(error) if error.is_retryable() && attempt < GROK_RETRY_DELAYS.len() => {
+                grok_poll_log(&format!(
+                    "attempt {} failed: {}; retrying",
+                    attempt + 1,
+                    error.describe()
+                ));
+                std::thread::sleep(GROK_RETRY_DELAYS[attempt]);
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn poll_grok_once() -> Result<UsageData, GrokFetchError> {
     let token = match read_cursor_access_token() {
         Some(token) => token,
         None => {
             diagnose::log("Grok usage poll failed: no cursor-agent credentials found");
-            return Err(PollError::NoCredentials);
+            return Err(GrokFetchError::NoCredentials);
         }
     };
 
@@ -458,13 +617,65 @@ fn poll_grok() -> Result<UsageData, PollError> {
 
     match fetch_grok_usage(&token) {
         Ok(data) => Ok(data),
-        Err(PollError::AuthRequired) => {
+        Err(GrokFetchError::Auth(_)) => {
             cli_refresh_cursor_token();
-            let refreshed = read_cursor_access_token().ok_or(PollError::TokenExpired)?;
+            let refreshed = read_cursor_access_token().ok_or(GrokFetchError::NoCredentials)?;
             fetch_grok_usage(&refreshed)
         }
         Err(error) => Err(error),
     }
+}
+
+/// Append one line to grok-poll.log next to the exe, rotating to `.log.1` at
+/// GROK_POLL_LOG_MAX_BYTES. Callers must only pass error kinds and status codes.
+fn grok_poll_log(message: &str) {
+    diagnose::log(format!("grok: {message}"));
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+    else {
+        return;
+    };
+    let path = dir.join(GROK_POLL_LOG_NAME);
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() >= GROK_POLL_LOG_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, dir.join(format!("{GROK_POLL_LOG_NAME}.1")));
+    }
+    let profile = std::env::args()
+        .skip_while(|arg| arg != "--profile")
+        .nth(1)
+        .map(|name| {
+            name.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "default".to_string());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{} [{profile}] {message}", local_timestamp());
+    }
+}
+
+fn local_timestamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    )
+}
+
+/// Single-line, length-capped text for grok-poll.log.
+fn grok_log_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect()
 }
 
 fn refresh_or_fallback(mut creds: Credentials) -> Result<Credentials, PollError> {
@@ -1426,8 +1637,19 @@ fn fetch_kimi_usage(token: &str) -> Result<UsageData, PollError> {
     kimi_usage_from_response(response).ok_or(PollError::RequestFailed)
 }
 
-fn fetch_grok_usage(token: &str) -> Result<UsageData, PollError> {
-    let agent = build_agent()?;
+fn grok_agent() -> Result<ureq::Agent, GrokFetchError> {
+    let tls = native_tls::TlsConnector::new().map_err(|error| {
+        GrokFetchError::Transport(grok_log_text(&format!("tls init: {error}"), 200))
+    })?;
+    Ok(ureq::AgentBuilder::new()
+        .timeout_connect(GROK_CONNECT_TIMEOUT)
+        .timeout(GROK_REQUEST_TIMEOUT)
+        .tls_connector(std::sync::Arc::new(tls))
+        .build())
+}
+
+fn fetch_grok_usage(token: &str) -> Result<UsageData, GrokFetchError> {
+    let agent = grok_agent()?;
 
     let resp = match agent
         .post(GROK_USAGE_URL)
@@ -1442,27 +1664,58 @@ fn fetch_grok_usage(token: &str) -> Result<UsageData, PollError> {
             diagnose::log(format!(
                 "Grok usage endpoint returned auth error status {code}; refresh required"
             ));
-            return Err(PollError::AuthRequired);
+            return Err(GrokFetchError::Auth(code));
         }
-        Err(error) => {
-            diagnose::log_error("Grok usage endpoint request failed", error);
-            return Err(PollError::RequestFailed);
+        Err(ureq::Error::Status(code, resp)) => {
+            diagnose::log(format!("Grok usage endpoint returned status {code}"));
+            return Err(GrokFetchError::Status(code, connect_error_code(resp)));
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            diagnose::log_error("Grok usage endpoint request failed", &transport);
+            return Err(GrokFetchError::Transport(describe_transport(&transport)));
         }
     };
 
     let response: CursorPeriodUsageResponse = match resp.into_json() {
         Ok(response) => response,
         Err(error) => {
-            diagnose::log_error("unable to parse Grok usage response", error);
-            return Err(PollError::RequestFailed);
+            diagnose::log_error("unable to parse Grok usage response", &error);
+            return Err(GrokFetchError::Parse(grok_log_text(
+                &error.to_string(),
+                200,
+            )));
         }
     };
 
-    let data = grok_usage_from_response(response);
-    if data.is_none() {
+    grok_usage_from_response(response).ok_or_else(|| {
         diagnose::log("Grok usage response has no planUsage (plan not supported)");
+        GrokFetchError::NoPlanUsage
+    })
+}
+
+/// Transport error kind and message (no URL, headers or body).
+fn describe_transport(transport: &ureq::Transport) -> String {
+    let mut detail = transport.kind().to_string();
+    if let Some(message) = transport.message() {
+        detail.push_str(": ");
+        detail.push_str(message);
     }
-    data.ok_or(PollError::RequestFailed)
+    if let Some(source) = std::error::Error::source(transport) {
+        detail.push_str(" (");
+        detail.push_str(&source.to_string());
+        detail.push(')');
+    }
+    grok_log_text(&detail, 200)
+}
+
+/// Connect error bodies look like `{"code":"unavailable","message":...}`; keep
+/// only the short, well-formed code.
+fn connect_error_code(resp: ureq::Response) -> Option<String> {
+    let body = resp.into_string().ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let code = value.get("code")?.as_str()?;
+    (code.len() <= 40 && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then(|| code.to_string())
 }
 
 /// Included-usage percent of the current billing cycle, stored in `weekly`
@@ -2552,6 +2805,118 @@ mod tests {
 
         assert_eq!(data.claude_code.unwrap().session.percentage, 64.0);
         assert!(data.grok.is_none());
+    }
+
+    #[test]
+    fn grok_stale_and_unavailable_outcomes_map_into_app_data() {
+        let stale = poll_with(
+            false,
+            false,
+            false,
+            false,
+            true,
+            || unreachable!("claude code is disabled"),
+            || unreachable!("codex is disabled"),
+            || unreachable!("antigravity is disabled"),
+            || unreachable!("kimi is disabled"),
+            || Ok(GrokOutcome::Stale(usage_with_session_percent(12.0))),
+        )
+        .expect("stale grok data keeps the poll successful");
+        assert!(stale.grok_stale);
+        assert_eq!(stale.grok.unwrap().session.percentage, 12.0);
+
+        let unavailable = poll_with(
+            false,
+            false,
+            false,
+            false,
+            true,
+            || unreachable!("claude code is disabled"),
+            || unreachable!("codex is disabled"),
+            || unreachable!("antigravity is disabled"),
+            || unreachable!("kimi is disabled"),
+            || Ok(GrokOutcome::Unavailable),
+        )
+        .expect("n/a grok keeps the poll successful");
+        assert!(unavailable.grok_unavailable);
+        assert!(unavailable.grok.is_none());
+    }
+
+    #[test]
+    fn grok_failure_serves_last_good_value_until_stale_limit() {
+        let mut cache = GrokCache::default();
+        let start = Instant::now();
+
+        assert!(matches!(
+            grok_outcome(&mut cache, Ok(usage_with_session_percent(30.0)), start),
+            Ok(GrokOutcome::Fresh(_))
+        ));
+
+        let transient = GrokFetchError::Transport("Network Error: timed out".to_string());
+        match grok_outcome(
+            &mut cache,
+            Err(transient.clone()),
+            start + Duration::from_secs(600),
+        ) {
+            Ok(GrokOutcome::Stale(data)) => assert_eq!(data.session.percentage, 30.0),
+            other => panic!("expected stale value, got {other:?}"),
+        }
+        match grok_outcome(
+            &mut cache,
+            Err(GrokFetchError::NoPlanUsage),
+            start + Duration::from_secs(600),
+        ) {
+            Ok(GrokOutcome::Stale(_)) => {}
+            other => panic!("expected stale value, got {other:?}"),
+        }
+
+        let expired = start + GROK_STALE_MAX + Duration::from_secs(1);
+        assert_eq!(
+            grok_outcome(&mut cache, Err(transient), expired).unwrap_err(),
+            PollError::RequestFailed
+        );
+        assert_eq!(
+            grok_outcome(&mut cache, Err(GrokFetchError::Auth(401)), expired).unwrap_err(),
+            PollError::AuthRequired
+        );
+    }
+
+    #[test]
+    fn grok_without_any_success_errors_or_reports_unavailable() {
+        let mut cache = GrokCache::default();
+        let now = Instant::now();
+        assert_eq!(
+            grok_outcome(&mut cache, Err(GrokFetchError::Status(503, None)), now).unwrap_err(),
+            PollError::RequestFailed
+        );
+        assert!(matches!(
+            grok_outcome(&mut cache, Err(GrokFetchError::NoPlanUsage), now),
+            Ok(GrokOutcome::Unavailable)
+        ));
+        assert_eq!(
+            grok_outcome(&mut cache, Err(GrokFetchError::NoCredentials), now).unwrap_err(),
+            PollError::NoCredentials
+        );
+    }
+
+    #[test]
+    fn grok_fetch_errors_retry_only_transient_failures() {
+        assert!(GrokFetchError::Transport("Io".to_string()).is_retryable());
+        assert!(GrokFetchError::Status(502, None).is_retryable());
+        assert!(GrokFetchError::Parse("eof".to_string()).is_retryable());
+        assert!(!GrokFetchError::Auth(401).is_retryable());
+        assert!(!GrokFetchError::NoPlanUsage.is_retryable());
+        assert!(!GrokFetchError::NoCredentials.is_retryable());
+        assert_eq!(
+            GrokFetchError::Status(503, Some("unavailable".to_string())).describe(),
+            "http status=503 code=unavailable"
+        );
+    }
+
+    #[test]
+    fn grok_log_text_is_single_line_and_capped() {
+        assert_eq!(grok_log_text("a\r\nb", 10), "a  b");
+        assert_eq!(grok_log_text("abcdef", 3), "abc");
     }
 
     #[test]

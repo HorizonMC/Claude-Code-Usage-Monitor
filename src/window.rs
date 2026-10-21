@@ -859,9 +859,25 @@ fn refresh_usage_texts(state: &mut AppState) {
     }
 
     if let Some(grok) = data.grok.as_ref() {
-        state.grok_text = poller::format_line(&grok.weekly, strings);
+        let text = poller::format_line(&grok.weekly, strings);
+        state.grok_text = if data.grok_stale {
+            mark_stale(&text)
+        } else {
+            text
+        };
+    } else if data.grok_unavailable {
+        state.grok_text = "n/a".to_string();
     } else if state.show_grok {
         state.grok_text = "!".to_string();
+    }
+}
+
+/// Subtle, width-neutral stale marker: "45%\u{00b7}6d" -> "45%~6d", "45%" -> "45%~".
+fn mark_stale(text: &str) -> String {
+    if text.contains('\u{00b7}') {
+        text.replace('\u{00b7}', "~")
+    } else {
+        format!("{text}~")
     }
 }
 

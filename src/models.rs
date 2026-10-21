@@ -22,4 +22,8 @@ pub struct AppUsageData {
     pub kimi: Option<UsageData>,
     /// Grok Bot (Cursor plan) included usage; only `weekly` is populated.
     pub grok: Option<UsageData>,
+    /// `grok` is the last good value, kept because the latest Grok poll failed.
+    pub grok_stale: bool,
+    /// The Grok endpoint answered but reports no planUsage for this account.
+    pub grok_unavailable: bool,
 }
