@@ -9,6 +9,7 @@ mod sysinfo;
 mod theme;
 mod tray_icon;
 mod updater;
+mod usage_export;
 mod window;
 
 /// `--profile <name>` runs a second, independent widget (own settings, mutex

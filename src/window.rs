@@ -2698,6 +2698,7 @@ fn do_poll(send_hwnd: SendHwnd) {
                     data.kimi.as_ref().map(|d| d.session.percentage).unwrap_or(-1.0),
                     data.grok.as_ref().map(|d| d.weekly.percentage).unwrap_or(-1.0),
                 ));
+                crate::usage_export::write(profile(), &data);
                 s.data = Some(data);
                 s.last_poll_ok = true;
                 refresh_usage_texts(s);
