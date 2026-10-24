@@ -1894,7 +1894,16 @@ fn fetch_antigravity_usage_from_endpoint(
     let project = fetch_antigravity_project(base_url, token)?;
     if let Some(project) = project.as_deref() {
         match fetch_antigravity_quota_summary(base_url, token, project) {
-            Ok(data) => return Ok(data),
+            Ok(mut data) => {
+                // The summary doesn't always include the Argon group; per-model
+                // quota does, so fill it from there.
+                if data.model_weekly.is_none() {
+                    data.model_weekly = fetch_antigravity_models(base_url, token, Some(project))
+                        .ok()
+                        .and_then(antigravity_argon_from_models);
+                }
+                return Ok(data);
+            }
             Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
             Err(error) => diagnose::log(format!(
                 "Antigravity retrieveUserQuotaSummary failed, falling back to model quota: {error:?}"
@@ -1956,6 +1965,40 @@ fn fetch_antigravity_model_quota(
     token: &str,
     project: Option<&str>,
 ) -> Result<UsageSection, PollError> {
+    let models = fetch_antigravity_models(base_url, token, project)?;
+    best_antigravity_section(models.into_iter().filter_map(|(model, info)| {
+        let quota = info.quota_info?;
+        if !is_antigravity_display_model(&model) {
+            return None;
+        }
+        antigravity_section_from_quota(quota)
+    }))
+    .ok_or(PollError::RequestFailed)
+}
+
+/// Gemini 4 Argon quota from the per-model list (all argon variants share it;
+/// take the most used).
+fn antigravity_argon_from_models(
+    models: HashMap<String, AntigravityModelInfo>,
+) -> Option<UsageSection> {
+    best_antigravity_section(models.into_iter().filter_map(|(model, info)| {
+        if !model.to_ascii_lowercase().contains("argon") {
+            return None;
+        }
+        let quota = info.quota_info?;
+        diagnose::log(format!(
+            "Antigravity model {model}: remaining={:?} reset={:?}",
+            quota.remaining_fraction, quota.reset_time
+        ));
+        antigravity_section_from_quota(quota)
+    }))
+}
+
+fn fetch_antigravity_models(
+    base_url: &str,
+    token: &str,
+    project: Option<&str>,
+) -> Result<HashMap<String, AntigravityModelInfo>, PollError> {
     let agent = build_agent()?;
     let body = match project {
         Some(project) => serde_json::json!({ "project": project }),
@@ -1993,14 +2036,7 @@ fn fetch_antigravity_model_quota(
         }
     };
 
-    best_antigravity_section(response.models.into_iter().filter_map(|(model, info)| {
-        let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
-            return None;
-        }
-        antigravity_section_from_quota(quota)
-    }))
-    .ok_or(PollError::RequestFailed)
+    Ok(response.models)
 }
 
 fn fetch_antigravity_quota_summary(
@@ -2082,8 +2118,37 @@ fn antigravity_usage_from_summary_for(
     want_claude: bool,
 ) -> Option<UsageData> {
     let mut fallback = None;
+    let groups = response.groups.unwrap_or_default();
+    let argon = antigravity_argon_section(&groups);
+    for group in &groups {
+        let buckets: Vec<String> = group
+            .buckets
+            .iter()
+            .flatten()
+            .map(|b| {
+                format!(
+                    "{}/{}/{}={:?}",
+                    b.bucket_id.as_deref().unwrap_or("?"),
+                    b.display_name.as_deref().unwrap_or("?"),
+                    b.window.as_deref().unwrap_or("?"),
+                    b.remaining_fraction
+                )
+            })
+            .collect();
+        diagnose::log(format!(
+            "Antigravity quota group {:?}: {}",
+            group.display_name,
+            buckets.join(", ")
+        ));
+    }
+    let with_argon = |usage: Option<UsageData>| {
+        usage.map(|mut data| {
+            data.model_weekly = argon.clone();
+            data
+        })
+    };
 
-    for group in response.groups.unwrap_or_default() {
+    for group in groups {
         let wanted = if want_claude {
             is_antigravity_claude_summary_group(&group)
         } else {
@@ -2092,7 +2157,7 @@ fn antigravity_usage_from_summary_for(
         let usage = antigravity_usage_from_summary_group(group);
 
         if wanted && usage.is_some() {
-            return usage;
+            return with_argon(usage);
         }
 
         if fallback.is_none() {
@@ -2100,7 +2165,41 @@ fn antigravity_usage_from_summary_for(
         }
     }
 
-    fallback
+    with_argon(fallback)
+}
+
+fn is_antigravity_argon_text(text: Option<&str>) -> bool {
+    text.is_some_and(|t| t.to_ascii_lowercase().contains("argon"))
+}
+
+fn is_antigravity_argon_bucket(bucket: &AntigravityQuotaSummaryBucket) -> bool {
+    is_antigravity_argon_text(bucket.bucket_id.as_deref())
+        || is_antigravity_argon_text(bucket.display_name.as_deref())
+}
+
+fn is_antigravity_argon_group(group: &AntigravityQuotaSummaryGroup) -> bool {
+    is_antigravity_argon_text(group.display_name.as_deref())
+}
+
+/// Gemini 4 Argon has its own (weekly) quota on Pro plans, separate from the
+/// Gemini and Claude/GPT groups. Prefer its weekly bucket, else any bucket.
+fn antigravity_argon_section(groups: &[AntigravityQuotaSummaryGroup]) -> Option<UsageSection> {
+    let buckets: Vec<&AntigravityQuotaSummaryBucket> = groups
+        .iter()
+        .flat_map(|group| {
+            let whole_group = is_antigravity_argon_group(group);
+            group
+                .buckets
+                .iter()
+                .flatten()
+                .filter(move |bucket| whole_group || is_antigravity_argon_bucket(bucket))
+        })
+        .collect();
+    buckets
+        .iter()
+        .find(|b| b.window.as_deref().is_some_and(|w| w.eq_ignore_ascii_case("weekly")))
+        .or_else(|| buckets.first())
+        .and_then(|b| antigravity_section_from_summary_bucket(b))
 }
 
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
@@ -2108,6 +2207,9 @@ fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> 
     let mut has_quota = false;
 
     for bucket in group.buckets.unwrap_or_default() {
+        if is_antigravity_argon_bucket(&bucket) {
+            continue;
+        }
         let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
             continue;
         };
@@ -2137,6 +2239,11 @@ fn is_antigravity_claude_summary_group(group: &AntigravityQuotaSummaryGroup) -> 
 }
 
 fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummaryGroup) -> bool {
+    !is_antigravity_argon_group(group)
+        && is_antigravity_gemini_like_group(group)
+}
+
+fn is_antigravity_gemini_like_group(group: &AntigravityQuotaSummaryGroup) -> bool {
     group
         .display_name
         .as_deref()

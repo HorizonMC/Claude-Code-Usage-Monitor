@@ -842,6 +842,12 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.codex_weekly_text = "!".to_string();
     }
 
+    *ARGON_BAR.lock().unwrap_or_else(|p| p.into_inner()) = data
+        .antigravity
+        .as_ref()
+        .and_then(|a| a.model_weekly.as_ref())
+        .map(|section| (section.percentage, poller::format_line(section, strings)));
+
     if let Some(antigravity) = data.antigravity.as_ref() {
         state.antigravity_session_text = poller::format_line(&antigravity.session, strings);
         state.antigravity_weekly_text =
@@ -1292,6 +1298,11 @@ const PROVIDER_GAP: i32 = 10;
 const BAR_LABEL_SHORT_W: i32 = 20;
 const BAR_LABEL_LONG_W: i32 = 33;
 const CLAUDE_BAR_LABELS: [&str; 3] = ["5h", "Wk", "Fable"];
+const ARGON_BAR_LABEL: &str = "Argon";
+
+/// Antigravity's separate Gemini 4 Argon weekly quota (percent, text), set by
+/// `refresh_usage_texts`; None when the account has no Argon bucket.
+static ARGON_BAR: Mutex<Option<(f64, String)>> = Mutex::new(None);
 /// Grok has no logo mask: the bar label names the provider instead.
 const GROK_BAR_LABEL: &str = "Grok";
 
@@ -1459,7 +1470,11 @@ fn provider_rows_width(
         sections.push(unbranded_section_width(&[GROK_BAR_LABEL]));
     }
     if show_antigravity {
-        sections.push(provider_section_width(&CLAUDE_BAR_LABELS[..2]));
+        sections.push(provider_section_width(&[
+            CLAUDE_BAR_LABELS[0],
+            CLAUDE_BAR_LABELS[1],
+            ARGON_BAR_LABEL,
+        ]));
     }
     if show_kimi {
         sections.push(provider_section_width(&CLAUDE_BAR_LABELS[..2]));
@@ -2254,6 +2269,7 @@ fn paint_content(
             *text_color
         };
 
+        let argon_bar = ARGON_BAR.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut sections: Vec<ProviderSection> = Vec::new();
         if show_claude_code {
             let mut bars = vec![
@@ -2357,6 +2373,15 @@ fn paint_content(
                     label: CLAUDE_BAR_LABELS[1],
                     percent: 0.0,
                     text: "",
+                    accent: *antigravity_accent,
+                    value_color: antigravity_value_color,
+                });
+            }
+            if let Some((percent, text)) = argon_bar.as_ref() {
+                bars.push(ProviderBar {
+                    label: ARGON_BAR_LABEL,
+                    percent: *percent,
+                    text,
                     accent: *antigravity_accent,
                     value_color: antigravity_value_color,
                 });
