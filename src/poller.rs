@@ -493,7 +493,15 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
         }
     };
 
-    fetch_antigravity_usage(&creds.access_token)
+    match fetch_antigravity_usage(&creds.access_token) {
+        Ok(data) => Ok(data),
+        Err(PollError::AuthRequired) => {
+            cli_refresh_antigravity_token();
+            let refreshed = read_antigravity_credentials().ok_or(PollError::TokenExpired)?;
+            fetch_antigravity_usage(&refreshed.access_token)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn poll_kimi() -> Result<UsageData, PollError> {
@@ -902,6 +910,35 @@ fn cli_refresh_cursor_token() {
     run_tree_with_timeout(&mut cmd, CLI_REFRESH_TIMEOUT, "cursor-agent token refresh");
 }
 
+/// The Antigravity access token lives about an hour and only `agy` refreshes it.
+/// `agy models` makes an authenticated call (no quota used), so agy refreshes the
+/// token and writes it back to the "gemini:antigravity" credential.
+fn cli_refresh_antigravity_token() {
+    if !cli_refresh_allowed(CliProvider::Antigravity) {
+        return;
+    }
+    let agy_path = resolve_windows_agy_path();
+    diagnose::log(format!(
+        "attempting Antigravity token refresh via {agy_path}"
+    ));
+
+    let mut cmd = if agy_path.to_lowercase().ends_with(".cmd") {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/c").arg(&agy_path).arg("models");
+        c
+    } else {
+        let mut c = Command::new(&agy_path);
+        c.arg("models");
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    run_tree_with_timeout(&mut cmd, CLI_REFRESH_TIMEOUT, "Antigravity token refresh");
+}
+
 /// Spawn a command and wait up to `timeout` for it to finish.
 /// Returns None if the process fails to start or exceeds the deadline.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
@@ -941,6 +978,7 @@ enum CliProvider {
     Codex,
     Kimi,
     Cursor,
+    Antigravity,
 }
 
 /// Rate-limit CLI refresh attempts per provider. Returns `false` (and logs)
@@ -1152,6 +1190,19 @@ fn resolve_windows_cursor_agent_path() -> String {
         &["cursor-agent.cmd", "cursor-agent"],
         "cursor-agent.cmd",
     )
+}
+
+/// The agy installer puts the binary in %LOCALAPPDATA%gyin; use that
+/// directly, else search PATH like the other CLIs.
+fn resolve_windows_agy_path() -> String {
+    static CACHE: OnceLock<String> = OnceLock::new();
+    if let Some(local) = dirs::data_local_dir() {
+        let exe = local.join("agy").join("bin").join("agy.exe");
+        if exe.is_file() {
+            return exe.to_string_lossy().into_owned();
+        }
+    }
+    resolve_cli_path(&CACHE, &["agy.exe", "agy.cmd", "agy"], "agy.exe")
 }
 
 /// Result of [`claude_account_email_cached`].
