@@ -2060,14 +2060,38 @@ fn antigravity_section_from_summary_bucket(
     })
 }
 
+/// Which Antigravity quota group the widget shows: Gemini (default) or the
+/// "Claude and GPT models" group (settings `antigravity_group: "claude"`).
+static ANTIGRAVITY_SHOW_CLAUDE_GROUP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_antigravity_claude_group(enabled: bool) {
+    ANTIGRAVITY_SHOW_CLAUDE_GROUP.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn antigravity_claude_group() -> bool {
+    ANTIGRAVITY_SHOW_CLAUDE_GROUP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> Option<UsageData> {
+    antigravity_usage_from_summary_for(response, antigravity_claude_group())
+}
+
+fn antigravity_usage_from_summary_for(
+    response: AntigravityQuotaSummaryResponse,
+    want_claude: bool,
+) -> Option<UsageData> {
     let mut fallback = None;
 
     for group in response.groups.unwrap_or_default() {
-        let is_gemini = is_antigravity_gemini_summary_group(&group);
+        let wanted = if want_claude {
+            is_antigravity_claude_summary_group(&group)
+        } else {
+            is_antigravity_gemini_summary_group(&group)
+        };
         let usage = antigravity_usage_from_summary_group(group);
 
-        if is_gemini && usage.is_some() {
+        if wanted && usage.is_some() {
             return usage;
         }
 
@@ -2102,6 +2126,14 @@ fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> 
     }
 
     has_quota.then_some(data)
+}
+
+fn is_antigravity_claude_summary_group(group: &AntigravityQuotaSummaryGroup) -> bool {
+    let has_claude = |text: &Option<String>| {
+        text.as_deref()
+            .is_some_and(|t| t.to_ascii_lowercase().contains("claude"))
+    };
+    has_claude(&group.display_name) || has_claude(&group.description)
 }
 
 fn is_antigravity_gemini_summary_group(group: &AntigravityQuotaSummaryGroup) -> bool {
@@ -2617,7 +2649,12 @@ fn is_leap(y: u64) -> bool {
 
 /// Format a usage section as "X%·Yh" style text (compact, no spaces)
 pub fn format_line(section: &UsageSection, strings: Strings) -> String {
-    let pct = format!("{:.0}%", section.percentage);
+    // Under 1% keep one decimal so small but real usage doesn't read as "0%".
+    let pct = if section.percentage > 0.0 && section.percentage < 0.95 {
+        format!("{:.1}%", section.percentage)
+    } else {
+        format!("{:.0}%", section.percentage)
+    };
     let cd = format_countdown(section.resets_at, strings);
     if cd.is_empty() {
         pct

@@ -414,6 +414,9 @@ struct SettingsFile {
     show_grok: bool,
     #[serde(default = "default_show_system")]
     show_system: bool,
+    /// "claude" shows Antigravity's Claude/GPT quota group instead of Gemini.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_group: Option<String>,
 }
 
 impl Default for SettingsFile {
@@ -432,6 +435,7 @@ impl Default for SettingsFile {
             show_kimi: false,
             show_grok: default_show_grok(),
             show_system: true,
+            antigravity_group: None,
         }
     }
 }
@@ -535,6 +539,7 @@ fn save_state_settings() {
             show_kimi: s.show_kimi,
             show_grok: s.show_grok,
             show_system: s.show_system,
+            antigravity_group: poller::antigravity_claude_group().then(|| "claude".to_string()),
         });
     }
 }
@@ -1645,6 +1650,7 @@ pub fn run() {
         }
 
         let settings = load_settings();
+        poller::set_antigravity_claude_group(settings.antigravity_group.as_deref() == Some("claude"));
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
         let install_channel = updater::current_install_channel();
