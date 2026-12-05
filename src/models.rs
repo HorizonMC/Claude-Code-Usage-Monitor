@@ -10,8 +10,14 @@ pub struct UsageSection {
 pub struct UsageData {
     pub session: UsageSection,
     pub weekly: UsageSection,
-    /// Model-scoped weekly limit (e.g. Fable) from the usage API `limits` array
+    /// Model-scoped weekly limit (e.g. Fable) from the usage API `limits` array.
+    /// For Antigravity this holds the Gemini 4 Argon bucket when present.
     pub model_weekly: Option<UsageSection>,
+    /// Antigravity Gemini 5h bucket, from retrieveUserQuotaSummary or
+    /// fetchAvailableModels. Other providers leave this unset.
+    pub gemini_session: Option<UsageSection>,
+    /// Antigravity plan from loadCodeAssist (`free` or `Pro`). Other providers leave this unset.
+    pub plan_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -254,6 +254,8 @@ struct AntigravityTokenData {
 struct AntigravityLoadResponse {
     #[serde(rename = "cloudaicompanionProject")]
     project: Option<String>,
+    #[serde(rename = "currentTier", default)]
+    current_tier: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -267,7 +269,7 @@ struct AntigravityModelInfo {
     quota_info: Option<AntigravityQuotaInfo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct AntigravityQuotaInfo {
     #[serde(rename = "remainingFraction")]
     remaining_fraction: Option<f64>,
@@ -1891,17 +1893,14 @@ fn fetch_antigravity_usage_from_endpoint(
     base_url: &str,
     token: &str,
 ) -> Result<UsageData, PollError> {
-    let project = fetch_antigravity_project(base_url, token)?;
+    let (project, plan_label) = fetch_antigravity_project(base_url, token)?;
     if let Some(project) = project.as_deref() {
         match fetch_antigravity_quota_summary(base_url, token, project) {
             Ok(mut data) => {
-                // The summary doesn't always include the Argon group; per-model
-                // quota does, so fill it from there.
-                if data.model_weekly.is_none() {
-                    data.model_weekly = fetch_antigravity_models(base_url, token, Some(project))
-                        .ok()
-                        .and_then(antigravity_argon_from_models);
-                }
+                data.plan_label = plan_label.clone();
+                // Summary may omit Argon and/or Gemini 5h; per-model quota fills the gaps.
+                let models = fetch_antigravity_models(base_url, token, Some(project)).ok();
+                fill_antigravity_from_models(&mut data, models.as_ref());
                 return Ok(data);
             }
             Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
@@ -1911,17 +1910,21 @@ fn fetch_antigravity_usage_from_endpoint(
         }
     }
 
-    let session = fetch_antigravity_model_quota(base_url, token, project.as_deref())?;
-    let weekly = UsageSection::default();
-
-    Ok(UsageData {
-        session,
-        weekly,
-        model_weekly: None,
-    })
+    let models = fetch_antigravity_models(base_url, token, project.as_deref())?;
+    let mut data = UsageData {
+        session: antigravity_model_quota_from_map(&models).ok_or(PollError::RequestFailed)?,
+        weekly: UsageSection::default(),
+        plan_label,
+        ..UsageData::default()
+    };
+    fill_antigravity_from_models(&mut data, Some(&models));
+    Ok(data)
 }
 
-fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
+fn fetch_antigravity_project(
+    base_url: &str,
+    token: &str,
+) -> Result<(Option<String>, Option<String>), PollError> {
     let agent = build_agent()?;
     let body = serde_json::json!({
         "metadata": {
@@ -1957,39 +1960,81 @@ fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<Strin
         }
     };
 
-    Ok(response.project.filter(|project| !project.is_empty()))
+    let project = response.project.filter(|project| !project.is_empty());
+    let plan_label = antigravity_plan_label(response.current_tier.as_ref());
+    Ok((project, plan_label))
 }
 
-fn fetch_antigravity_model_quota(
-    base_url: &str,
-    token: &str,
-    project: Option<&str>,
-) -> Result<UsageSection, PollError> {
-    let models = fetch_antigravity_models(base_url, token, project)?;
-    best_antigravity_section(models.into_iter().filter_map(|(model, info)| {
-        let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
+fn antigravity_model_quota_from_map(
+    models: &HashMap<String, AntigravityModelInfo>,
+) -> Option<UsageSection> {
+    best_antigravity_section(models.iter().filter_map(|(model, info)| {
+        let quota = info.quota_info.clone()?;
+        if !is_antigravity_display_model(model) {
             return None;
         }
         antigravity_section_from_quota(quota)
     }))
-    .ok_or(PollError::RequestFailed)
 }
 
-/// Gemini 4 Argon quota from the per-model list (all argon variants share it;
-/// take the most used).
+fn fill_antigravity_from_models(
+    data: &mut UsageData,
+    models: Option<&HashMap<String, AntigravityModelInfo>>,
+) {
+    let Some(models) = models else {
+        return;
+    };
+    if data.model_weekly.is_none() {
+        data.model_weekly = antigravity_argon_from_models(models);
+    }
+    if data.gemini_session.is_none() {
+        data.gemini_session = antigravity_gemini_from_models(models);
+    }
+    // On free plans, gemini-4 models often share the Gemini 5h pool. Only keep
+    // Argon when its remaining/reset actually differs from Gemini or Claude 5h.
+    if let Some(argon) = data.model_weekly.as_ref() {
+        let same_as_gemini = data
+            .gemini_session
+            .as_ref()
+            .is_some_and(|gemini| antigravity_sections_equivalent(argon, gemini));
+        let same_as_claude_5h = antigravity_sections_equivalent(argon, &data.session);
+        if same_as_gemini || same_as_claude_5h {
+            data.model_weekly = None;
+        }
+    }
+}
+
+fn antigravity_sections_equivalent(a: &UsageSection, b: &UsageSection) -> bool {
+    (a.percentage - b.percentage).abs() < 0.01 && a.resets_at == b.resets_at
+}
+
+/// Gemini 4 Argon quota from the per-model list (all argon / gemini-4 variants
+/// share it; take the most used).
 fn antigravity_argon_from_models(
-    models: HashMap<String, AntigravityModelInfo>,
+    models: &HashMap<String, AntigravityModelInfo>,
 ) -> Option<UsageSection> {
-    best_antigravity_section(models.into_iter().filter_map(|(model, info)| {
-        if !model.to_ascii_lowercase().contains("argon") {
+    best_antigravity_section(models.iter().filter_map(|(model, info)| {
+        if !is_antigravity_argon_text(Some(model)) {
             return None;
         }
-        let quota = info.quota_info?;
+        let quota = info.quota_info.clone()?;
         diagnose::log(format!(
             "Antigravity model {model}: remaining={:?} reset={:?}",
             quota.remaining_fraction, quota.reset_time
         ));
+        antigravity_section_from_quota(quota)
+    }))
+}
+
+/// Gemini 5h pool from per-model quota (shared across non-Argon Gemini models).
+fn antigravity_gemini_from_models(
+    models: &HashMap<String, AntigravityModelInfo>,
+) -> Option<UsageSection> {
+    best_antigravity_section(models.iter().filter_map(|(model, info)| {
+        if !is_antigravity_gemini_model_name(model) || is_antigravity_argon_text(Some(model)) {
+            return None;
+        }
+        let quota = info.quota_info.clone()?;
         antigravity_section_from_quota(quota)
     }))
 }
@@ -2115,11 +2160,9 @@ fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> 
 
 fn antigravity_usage_from_summary_for(
     response: AntigravityQuotaSummaryResponse,
-    want_claude: bool,
+    _want_claude: bool,
 ) -> Option<UsageData> {
-    let mut fallback = None;
     let groups = response.groups.unwrap_or_default();
-    let argon = antigravity_argon_section(&groups);
     for group in &groups {
         let buckets: Vec<String> = group
             .buckets
@@ -2127,11 +2170,12 @@ fn antigravity_usage_from_summary_for(
             .flatten()
             .map(|b| {
                 format!(
-                    "{}/{}/{}={:?}",
+                    "{}/{}/{}={:?} resetTime={}",
                     b.bucket_id.as_deref().unwrap_or("?"),
                     b.display_name.as_deref().unwrap_or("?"),
                     b.window.as_deref().unwrap_or("?"),
-                    b.remaining_fraction
+                    b.remaining_fraction,
+                    if b.reset_time.is_some() { "present" } else { "absent" }
                 )
             })
             .collect();
@@ -2141,35 +2185,51 @@ fn antigravity_usage_from_summary_for(
             buckets.join(", ")
         ));
     }
-    let with_argon = |usage: Option<UsageData>| {
-        usage.map(|mut data| {
-            data.model_weekly = argon.clone();
-            data
-        })
+
+    let mut data = UsageData {
+        model_weekly: antigravity_argon_section(&groups),
+        ..UsageData::default()
     };
+    let mut has_quota = data.model_weekly.is_some();
+    let mut fallback = None;
 
     for group in groups {
-        let wanted = if want_claude {
-            is_antigravity_claude_summary_group(&group)
-        } else {
-            is_antigravity_gemini_summary_group(&group)
-        };
-        let usage = antigravity_usage_from_summary_group(group);
-
-        if wanted && usage.is_some() {
-            return with_argon(usage);
+        if is_antigravity_argon_group(&group) {
+            continue;
         }
-
-        if fallback.is_none() {
-            fallback = usage;
+        let Some(usage) = antigravity_usage_from_summary_group(&group) else {
+            continue;
+        };
+        if is_antigravity_claude_summary_group(&group) {
+            data.session = usage.session;
+            data.weekly = usage.weekly;
+            has_quota = true;
+        } else if is_antigravity_gemini_summary_group(&group) {
+            if usage.session.resets_at.is_some() || usage.session.percentage > 0.0 {
+                data.gemini_session = Some(usage.session);
+                has_quota = true;
+            }
+        } else if fallback.is_none() {
+            fallback = Some(usage);
         }
     }
 
-    with_argon(fallback)
+    if !has_quota {
+        if let Some(usage) = fallback {
+            data.session = usage.session;
+            data.weekly = usage.weekly;
+            has_quota = true;
+        }
+    }
+
+    has_quota.then_some(data)
 }
 
 fn is_antigravity_argon_text(text: Option<&str>) -> bool {
-    text.is_some_and(|t| t.to_ascii_lowercase().contains("argon"))
+    text.is_some_and(|t| {
+        let t = t.to_ascii_lowercase();
+        t.contains("argon") || t.contains("gemini-4") || t.contains("gemini_4") || t.contains("gemini4")
+    })
 }
 
 fn is_antigravity_argon_bucket(bucket: &AntigravityQuotaSummaryBucket) -> bool {
@@ -2202,15 +2262,15 @@ fn antigravity_argon_section(groups: &[AntigravityQuotaSummaryGroup]) -> Option<
         .and_then(|b| antigravity_section_from_summary_bucket(b))
 }
 
-fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
+fn antigravity_usage_from_summary_group(group: &AntigravityQuotaSummaryGroup) -> Option<UsageData> {
     let mut data = UsageData::default();
     let mut has_quota = false;
 
-    for bucket in group.buckets.unwrap_or_default() {
-        if is_antigravity_argon_bucket(&bucket) {
+    for bucket in group.buckets.iter().flatten() {
+        if is_antigravity_argon_bucket(bucket) {
             continue;
         }
-        let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
+        let Some(section) = antigravity_section_from_summary_bucket(bucket) else {
             continue;
         };
 
@@ -2276,6 +2336,31 @@ where
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.resets_at.cmp(&b.resets_at))
     })
+}
+
+/// Map loadCodeAssist `currentTier` (string or object) to a short plan label.
+fn antigravity_plan_label(tier: Option<&serde_json::Value>) -> Option<String> {
+    let value = tier?;
+    let id = if let Some(s) = value.as_str() {
+        s.to_string()
+    } else {
+        ["id", "tierId", "name", "displayName"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(|v| v.as_str()).map(str::to_string))?
+    };
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("pro") || lower.contains("paid") {
+        Some("Pro".to_string())
+    } else if lower.contains("free") {
+        Some("free".to_string())
+    } else {
+        None
+    }
+}
+
+fn is_antigravity_gemini_model_name(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("gemini") && !is_antigravity_argon_text(Some(model))
 }
 
 fn is_antigravity_display_model(model: &str) -> bool {
@@ -2443,11 +2528,63 @@ fn read_cursor_access_token() -> Option<String> {
                 &format!("unable to read cursor-agent credentials at {}", path.display()),
                 error,
             );
+            // Newer CLIs may keep only the DPAPI file.
+            return read_cursor_dpapi_access_token(&path);
+        }
+    };
+    let auth: Option<CursorAuthFile> = serde_json::from_str(&content).ok();
+    match auth.and_then(|auth| auth.access_token).filter(|token| !token.is_empty()) {
+        Some(token) => Some(token),
+        // `{"storedIn": "os-secret-store"}`: the tokens moved to auth.dpapi next to it.
+        None => read_cursor_dpapi_access_token(&path),
+    }
+}
+
+/// `auth.dpapi` next to auth.json: `{"version":1,"dpapi":"<base64>"}` where the
+/// payload is DPAPI (CurrentUser, no entropy) over the same JSON auth.json used
+/// to hold (`accessToken`, `refreshToken`, `apiKey`). Never logs token values.
+fn read_cursor_dpapi_access_token(auth_json_path: &std::path::Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct DpapiWrapper {
+        dpapi: String,
+    }
+    let path = auth_json_path.with_file_name("auth.dpapi");
+    let content = std::fs::read_to_string(&path).ok()?;
+    let wrapper: DpapiWrapper = match serde_json::from_str(&content) {
+        Ok(wrapper) => wrapper,
+        Err(_) => {
+            diagnose::log(format!("cursor auth.dpapi at {} has an unknown format", path.display()));
             return None;
         }
     };
-    let auth: CursorAuthFile = serde_json::from_str(&content).ok()?;
-    auth.access_token.filter(|token| !token.is_empty())
+    let mut encrypted = base64url_decode(wrapper.dpapi.trim())?;
+    let plain = dpapi_unprotect(&mut encrypted)?;
+    let auth: CursorAuthFile = serde_json::from_slice(&plain).ok()?;
+    let token = auth.access_token.filter(|token| !token.is_empty());
+    diagnose::log(format!(
+        "cursor credentials read from auth.dpapi (access token present: {})",
+        token.is_some()
+    ));
+    token
+}
+
+fn dpapi_unprotect(data: &mut [u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_mut_ptr(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if let Err(error) = CryptUnprotectData(&input, None, None, None, None, 0, &mut output) {
+            diagnose::log_error("CryptUnprotectData failed for cursor auth.dpapi", error);
+            return None;
+        }
+        let plain = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+        Some(plain)
+    }
 }
 
 fn base64url_decode(input: &str) -> Option<Vec<u8>> {
@@ -3155,7 +3292,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_summary_prefers_gemini_group() {
+    fn antigravity_summary_keeps_every_group() {
         let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
             r#"{
                 "groups": [
@@ -3166,13 +3303,13 @@ mod tests {
                                 "bucketId": "3p-weekly",
                                 "window": "weekly",
                                 "resetTime": "2026-06-20T18:32:02Z",
-                                "remainingFraction": 1
+                                "remainingFraction": 0.5
                             },
                             {
                                 "bucketId": "3p-5h",
                                 "window": "5h",
                                 "resetTime": "2026-06-13T23:32:02Z",
-                                "remainingFraction": 1
+                                "remainingFraction": 0.75
                             }
                         ]
                     },
@@ -3195,18 +3332,274 @@ mod tests {
                                 "remainingFraction": 0.9582575
                             }
                         ]
+                    },
+                    {
+                        "displayName": "Gemini 4 Argon",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-4-weekly",
+                                "window": "weekly",
+                                "resetTime": "2026-06-20T17:08:54Z",
+                                "remainingFraction": 0.8
+                            }
+                        ]
                     }
                 ]
             }"#,
         )
         .expect("summary response should deserialize");
 
-        let usage =
-            antigravity_usage_from_summary(response).expect("Gemini quota should be selected");
+        let usage = antigravity_usage_from_summary(response).expect("quotas should be parsed");
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
-        assert!(usage.weekly.resets_at.is_some());
+        assert!((usage.session.percentage - 25.0).abs() < 0.000001);
+        assert!((usage.weekly.percentage - 50.0).abs() < 0.000001);
+        let gemini = usage.gemini_session.expect("gemini 5h");
+        assert!((gemini.percentage - 4.17425).abs() < 0.000001);
+        let argon = usage.model_weekly.expect("argon weekly");
+        assert!((argon.percentage - 20.0).abs() < 0.000001);
         assert!(usage.session.resets_at.is_some());
+        assert!(usage.weekly.resets_at.is_some());
+        assert!(gemini.resets_at.is_some());
     }
+
+    #[test]
+    fn antigravity_argon_matcher_accepts_gemini4_names() {
+        assert!(is_antigravity_argon_text(Some("Argon")));
+        assert!(is_antigravity_argon_text(Some("gemini-4-flash")));
+        assert!(is_antigravity_argon_text(Some("GEMINI_4_PRO")));
+        assert!(is_antigravity_argon_text(Some("gemini4")));
+        assert!(!is_antigravity_argon_text(Some("gemini-2.5-pro")));
+        assert!(!is_antigravity_argon_text(Some("claude-sonnet")));
+    }
+
+    #[test]
+    fn antigravity_plan_label_from_tier() {
+        assert_eq!(
+            antigravity_plan_label(Some(&serde_json::json!("free-tier"))),
+            Some("free".to_string())
+        );
+        assert_eq!(
+            antigravity_plan_label(Some(&serde_json::json!({"id": "g1-pro-tier"}))),
+            Some("Pro".to_string())
+        );
+        assert_eq!(
+            antigravity_plan_label(Some(&serde_json::json!({"name": "Free"}))),
+            Some("free".to_string())
+        );
+        assert_eq!(antigravity_plan_label(Some(&serde_json::json!({"id": "unknown"}))), None);
+        assert_eq!(antigravity_plan_label(None), None);
+    }
+
+    #[test]
+    fn antigravity_models_fill_missing_gemini_and_argon() {
+        let mut models = HashMap::new();
+        models.insert(
+            "gemini-2.5-pro".to_string(),
+            AntigravityModelInfo {
+                quota_info: Some(AntigravityQuotaInfo {
+                    remaining_fraction: Some(0.6),
+                    reset_time: Some("2026-06-13T22:08:54Z".to_string()),
+                }),
+            },
+        );
+        models.insert(
+            "gemini-4-flash".to_string(),
+            AntigravityModelInfo {
+                quota_info: Some(AntigravityQuotaInfo {
+                    remaining_fraction: Some(0.25),
+                    reset_time: Some("2026-06-20T17:08:54Z".to_string()),
+                }),
+            },
+        );
+        let mut data = UsageData::default();
+        fill_antigravity_from_models(&mut data, Some(&models));
+        let gemini = data.gemini_session.expect("gemini 5h from models");
+        assert!((gemini.percentage - 40.0).abs() < 0.000001);
+        let argon = data.model_weekly.expect("argon from gemini-4 model");
+        assert!((argon.percentage - 75.0).abs() < 0.000001);
+    }
+
+    #[test]
+    fn antigravity_models_do_not_invent_argon_when_quota_matches_gemini() {
+        let mut models = HashMap::new();
+        let shared = Some(AntigravityQuotaInfo {
+            remaining_fraction: Some(1.0),
+            reset_time: Some("2026-06-13T22:08:54Z".to_string()),
+        });
+        models.insert(
+            "gemini-2.5-pro".to_string(),
+            AntigravityModelInfo { quota_info: shared.clone() },
+        );
+        models.insert(
+            "gemini-4-flash".to_string(),
+            AntigravityModelInfo { quota_info: shared },
+        );
+        let mut data = UsageData::default();
+        fill_antigravity_from_models(&mut data, Some(&models));
+        assert!(data.gemini_session.is_some());
+        assert!(data.model_weekly.is_none());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grok (xAI) subscription credits, read from xAI's own `grok` CLI
+// (~/.grok/bin/agent.exe): `grok agent stdio` speaks ACP (JSON-RPC over stdio);
+// after `authenticate` with the CLI's cached login, the `_x.ai/billing`
+// extension returns `config.creditUsagePercent` and `config.currentPeriod`
+// (weekly start/end) - the same numbers as `/usage` in the grok TUI.
+// The token never passes through this process: the CLI uses ~/.grok/auth.json.
+// ---------------------------------------------------------------------------
+
+const XAI_GROK_POLL_LOG_NAME: &str = "xai-grok-poll.log";
+const XAI_GROK_STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+pub struct XaiGrokUsage {
+    /// Credit used % of the current period, with the period end as reset time.
+    pub section: UsageSection,
+    /// Length of the current period in seconds (weekly on SuperGrok).
+    pub window_secs: f64,
+    pub tier: Option<String>,
+}
+
+fn xai_grok_poll_log(message: &str) {
+    diagnose::log(format!("xai-grok: {message}"));
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+    else {
+        return;
+    };
+    let path = dir.join(XAI_GROK_POLL_LOG_NAME);
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() >= GROK_POLL_LOG_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, dir.join(format!("{XAI_GROK_POLL_LOG_NAME}.1")));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(file, "{} {message}", local_timestamp());
+    }
+}
+
+fn xai_grok_cli_path() -> Option<PathBuf> {
+    let path = dirs::home_dir()?.join(".grok").join("bin").join("agent.exe");
+    path.exists().then_some(path)
+}
+
+/// Poll the xAI Grok subscription credit usage. Errors are short, token-free reasons.
+pub fn poll_xai_grok() -> Result<XaiGrokUsage, String> {
+    let result = poll_xai_grok_inner();
+    match &result {
+        Ok(usage) => xai_grok_poll_log(&format!(
+            "ok: {:.1}% used, period {}s, tier {}",
+            usage.section.percentage,
+            usage.window_secs as i64,
+            usage.tier.as_deref().unwrap_or("?")
+        )),
+        Err(reason) => xai_grok_poll_log(&format!("poll failed: {reason}")),
+    }
+    result
+}
+
+fn poll_xai_grok_inner() -> Result<XaiGrokUsage, String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let exe = xai_grok_cli_path().ok_or("grok CLI not installed (~/.grok/bin/agent.exe)")?;
+    let job = create_kill_on_close_job();
+    let mut child = Command::new(&exe)
+        .args(["agent", "stdio"])
+        .current_dir(dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    if let Some(job) = job.as_ref() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()));
+        }
+    }
+    let pid = child.id();
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let (tx, rx) = mpsc::channel::<serde_json::Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                if tx.send(value).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut request = |id: u64, method: &str, params: serde_json::Value| -> Result<serde_json::Value, String> {
+        let line = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{line}").map_err(|e| format!("{method}: write failed: {e}"))?;
+        stdin.flush().map_err(|e| format!("{method}: flush failed: {e}"))?;
+        let deadline = Instant::now() + XAI_GROK_STEP_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let message = rx
+                .recv_timeout(left)
+                .map_err(|_| format!("{method}: no response within {}s", XAI_GROK_STEP_TIMEOUT.as_secs()))?;
+            if message.get("id").and_then(|v| v.as_u64()) != Some(id) {
+                continue; // notifications, other ids
+            }
+            if let Some(error) = message.get("error") {
+                return Err(format!(
+                    "{method}: error {} {}",
+                    error.get("code").and_then(|c| c.as_i64()).unwrap_or(0),
+                    grok_log_text(error.get("message").and_then(|m| m.as_str()).unwrap_or(""), 80)
+                ));
+            }
+            return Ok(message.get("result").cloned().unwrap_or(serde_json::Value::Null));
+        }
+    };
+
+    let outcome = (|| {
+        request(1, "initialize", serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
+        request(2, "authenticate", serde_json::json!({"methodId": "cached_token"}))
+            .map_err(|e| format!("not logged in ({e})"))?;
+        let billing = request(3, "_x.ai/billing", serde_json::json!({}))?;
+        let config = billing.get("config").ok_or("billing: no config")?;
+        let percent = config
+            .get("creditUsagePercent")
+            .and_then(|v| v.as_f64())
+            .ok_or("billing: no creditUsagePercent")?;
+        let period = config.get("currentPeriod");
+        let start = parse_iso8601(period.and_then(|p| p.get("start")).and_then(|v| v.as_str()));
+        let end = parse_iso8601(period.and_then(|p| p.get("end")).and_then(|v| v.as_str()));
+        let window_secs = match (start, end) {
+            (Some(start), Some(end)) => end
+                .duration_since(start)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(604_800.0),
+            _ => 604_800.0,
+        };
+        Ok(XaiGrokUsage {
+            section: UsageSection {
+                percentage: percent.clamp(0.0, 100.0),
+                resets_at: end,
+            },
+            window_secs,
+            tier: billing
+                .get("subscription_tier")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+        })
+    })();
+
+    drop(stdin);
+    kill_process_tree(job.as_ref(), pid);
+    let _ = child.wait();
+    outcome
 }

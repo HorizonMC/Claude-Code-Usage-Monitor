@@ -12,7 +12,9 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -180,6 +182,7 @@ const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_MODEL_KIMI: u16 = 63;
 const IDM_MODEL_GROK: u16 = 64;
 const IDM_SHOW_SYSTEM: u16 = 70;
+const IDM_RING_LAYOUT: u16 = 71;
 
 /// Refresh interval for the local system stats block.
 const SYSTEM_POLL_MS: u32 = 2_000;
@@ -417,6 +420,13 @@ struct SettingsFile {
     /// "claude" shows Antigravity's Claude/GPT quota group instead of Gemini.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     antigravity_group: Option<String>,
+    /// "rings" draws one compact progress ring per provider (details on hover);
+    /// anything else (or absent) keeps the labelled bars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    /// Grok (xAI) subscription credits via the `grok` CLI (ring layout only).
+    #[serde(default = "default_show_xai_grok")]
+    show_xai_grok: bool,
 }
 
 impl Default for SettingsFile {
@@ -436,6 +446,8 @@ impl Default for SettingsFile {
             show_grok: default_show_grok(),
             show_system: true,
             antigravity_group: None,
+            layout: None,
+            show_xai_grok: default_show_xai_grok(),
         }
     }
 }
@@ -447,6 +459,11 @@ fn default_show_kimi() -> bool {
 /// Grok reads the cursor-agent login of this Windows user, so by default only
 /// the main (unnamed) instance shows it; named profiles opt in via the menu.
 fn default_show_grok() -> bool {
+    profile().is_none()
+}
+
+/// The grok CLI login belongs to this Windows user: main instance only by default.
+fn default_show_xai_grok() -> bool {
     profile().is_none()
 }
 
@@ -492,6 +509,7 @@ fn load_settings() -> SettingsFile {
                 show_kimi: false,
                 show_grok: false,
                 show_system: true,
+                show_xai_grok: false,
                 ..SettingsFile::default()
             }
         }
@@ -540,6 +558,8 @@ fn save_state_settings() {
             show_grok: s.show_grok,
             show_system: s.show_system,
             antigravity_group: poller::antigravity_claude_group().then(|| "claude".to_string()),
+            layout: ring_layout_enabled().then(|| "rings".to_string()),
+            show_xai_grok: SHOW_XAI_GROK.load(Ordering::Relaxed),
         });
     }
 }
@@ -842,12 +862,6 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.codex_weekly_text = "!".to_string();
     }
 
-    *ARGON_BAR.lock().unwrap_or_else(|p| p.into_inner()) = data
-        .antigravity
-        .as_ref()
-        .and_then(|a| a.model_weekly.as_ref())
-        .map(|section| (section.percentage, poller::format_line(section, strings)));
-
     if let Some(antigravity) = data.antigravity.as_ref() {
         state.antigravity_session_text = poller::format_line(&antigravity.session, strings);
         state.antigravity_weekly_text =
@@ -856,9 +870,19 @@ fn refresh_usage_texts(state: &mut AppState) {
             } else {
                 poller::format_line(&antigravity.weekly, strings)
             };
+        *ANTIGRAVITY_BARS.lock().unwrap_or_else(|p| p.into_inner()) = AntigravityBars {
+            gemini: antigravity.gemini_session.as_ref().map(|section| {
+                (section.percentage, poller::format_line(section, strings))
+            }),
+            argon: antigravity.model_weekly.as_ref().map(|section| {
+                (section.percentage, poller::format_line(section, strings))
+            }),
+            plan_label: antigravity.plan_label.clone(),
+        };
     } else if state.show_antigravity {
         state.antigravity_session_text = "!".to_string();
         state.antigravity_weekly_text = "!".to_string();
+        *ANTIGRAVITY_BARS.lock().unwrap_or_else(|p| p.into_inner()) = AntigravityBars::default();
     }
 
     if let Some(kimi) = data.kimi.as_ref() {
@@ -1298,11 +1322,23 @@ const PROVIDER_GAP: i32 = 10;
 const BAR_LABEL_SHORT_W: i32 = 20;
 const BAR_LABEL_LONG_W: i32 = 33;
 const CLAUDE_BAR_LABELS: [&str; 3] = ["5h", "Wk", "Fable"];
-const ARGON_BAR_LABEL: &str = "Argon";
+const ANTIGRAVITY_BAR_LABELS: [&str; 4] = ["C5h", "CWk", "G5h", "Argon"];
+/// Width reserved after the Antigravity bars for "agi", "agi free", or "agi Pro".
+const AGI_ROW_LABEL_W: i32 = 56;
 
-/// Antigravity's separate Gemini 4 Argon weekly quota (percent, text), set by
-/// `refresh_usage_texts`; None when the account has no Argon bucket.
-static ARGON_BAR: Mutex<Option<(f64, String)>> = Mutex::new(None);
+#[derive(Clone, Default)]
+struct AntigravityBars {
+    gemini: Option<(f64, String)>,
+    argon: Option<(f64, String)>,
+    plan_label: Option<String>,
+}
+
+/// Extra Antigravity buckets and plan, set by `refresh_usage_texts`.
+static ANTIGRAVITY_BARS: Mutex<AntigravityBars> = Mutex::new(AntigravityBars {
+    gemini: None,
+    argon: None,
+    plan_label: None,
+});
 /// Grok has no logo mask: the bar label names the provider instead.
 const GROK_BAR_LABEL: &str = "Grok";
 
@@ -1311,6 +1347,10 @@ static CLAUDE_LOGO_MASK: &[u8] = include_bytes!("logo_masks/claude.alpha");
 static CODEX_LOGO_MASK: &[u8] = include_bytes!("logo_masks/openai.alpha");
 static ANTIGRAVITY_LOGO_MASK: &[u8] = include_bytes!("logo_masks/antigravity.alpha");
 static KIMI_LOGO_MASK: &[u8] = include_bytes!("logo_masks/kimi.alpha");
+/// Cursor cube and Grok (xAI) mark, rasterised from the same SVG paths the
+/// artron bot (OpenBot) sidebar uses.
+static CURSOR_LOGO_MASK: &[u8] = include_bytes!("logo_masks/cursor.alpha");
+static XAI_GROK_LOGO_MASK: &[u8] = include_bytes!("logo_masks/grok.alpha");
 const BAR_RIGHT_MARGIN: i32 = 4;
 const TEXT_WIDTH: i32 = 48; // "100%·6d" (Segoe UI 12px)
 const MODEL_RIGHT_MARGIN: i32 = 3;
@@ -1428,6 +1468,16 @@ fn total_widget_width_for_flags(
     show_grok: bool,
     show_system: bool,
 ) -> i32 {
+    if ring_layout_enabled() {
+        let providers = show_claude_code as usize
+            + show_codex as usize
+            + show_antigravity as usize
+            + show_kimi as usize
+            + show_grok as usize
+            + SHOW_XAI_GROK.load(Ordering::Relaxed) as usize;
+        let system = if show_system { system_ring_count() } else { 0 };
+        return ring_layout_width(providers, system);
+    }
     let providers = provider_rows_width(
         show_claude_code,
         show_fable,
@@ -1470,11 +1520,19 @@ fn provider_rows_width(
         sections.push(unbranded_section_width(&[GROK_BAR_LABEL]));
     }
     if show_antigravity {
-        sections.push(provider_section_width(&[
-            CLAUDE_BAR_LABELS[0],
-            CLAUDE_BAR_LABELS[1],
-            ARGON_BAR_LABEL,
-        ]));
+        let ag_labels: &[&str] = if ANTIGRAVITY_BARS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .argon
+            .is_some()
+        {
+            &ANTIGRAVITY_BAR_LABELS
+        } else {
+            &ANTIGRAVITY_BAR_LABELS[..3]
+        };
+        sections.push(
+            provider_section_width(ag_labels) + sc(MODEL_RIGHT_MARGIN) + sc(AGI_ROW_LABEL_W),
+        );
     }
     if show_kimi {
         sections.push(provider_section_width(&CLAUDE_BAR_LABELS[..2]));
@@ -1665,6 +1723,8 @@ pub fn run() {
         }
 
         let settings = load_settings();
+        RING_LAYOUT.store(settings.layout.as_deref() == Some("rings"), Ordering::Relaxed);
+        SHOW_XAI_GROK.store(settings.show_xai_grok, Ordering::Relaxed);
         poller::set_antigravity_claude_group(settings.antigravity_group.as_deref() == Some("claude"));
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
@@ -2116,6 +2176,8 @@ fn render_layered() {
         let _ = DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
     }
+    // Keep an open hover tooltip in step with fresh data (countdowns, system stats).
+    refresh_ring_tip(hwnd);
 }
 
 /// Paint all widget content onto a DC with a given background color.
@@ -2161,6 +2223,11 @@ fn paint_content(
     show_system: bool,
     system: Option<&sysinfo::SystemStats>,
 ) {
+    if ring_layout_enabled() {
+        let items = current_ring_items();
+        paint_rings(hdc, width, height, is_dark, bg, text_color, &items);
+        return;
+    }
     unsafe {
         let client_rect = RECT {
             left: 0,
@@ -2269,7 +2336,7 @@ fn paint_content(
             *text_color
         };
 
-        let argon_bar = ARGON_BAR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let antigravity_bars = ANTIGRAVITY_BARS.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut sections: Vec<ProviderSection> = Vec::new();
         if show_claude_code {
             let mut bars = vec![
@@ -2304,6 +2371,7 @@ fn paint_content(
                 bars,
                 order: 0,
                 gap: sc(PROVIDER_GAP),
+                tag: None,
             });
         }
         if show_codex {
@@ -2333,6 +2401,7 @@ fn paint_content(
                 bars,
                 order: 2,
                 gap: sc(PROVIDER_GAP),
+                tag: None,
             });
         }
         if show_grok {
@@ -2349,11 +2418,12 @@ fn paint_content(
                 }],
                 order: 2,
                 gap: sc(PROVIDER_GAP),
+                tag: None,
             });
         }
         if show_antigravity {
             let mut bars = vec![ProviderBar {
-                label: CLAUDE_BAR_LABELS[0],
+                label: ANTIGRAVITY_BAR_LABELS[0],
                 percent: antigravity_session_pct,
                 text: antigravity_session_text,
                 accent: *antigravity_accent,
@@ -2361,7 +2431,7 @@ fn paint_content(
             }];
             if antigravity_weekly_text != "--" {
                 bars.push(ProviderBar {
-                    label: CLAUDE_BAR_LABELS[1],
+                    label: ANTIGRAVITY_BAR_LABELS[1],
                     percent: antigravity_weekly_pct,
                     text: antigravity_weekly_text,
                     accent: *antigravity_accent,
@@ -2370,28 +2440,50 @@ fn paint_content(
             } else {
                 // Reserve the weekly slot so rows stay aligned, rendered blank.
                 bars.push(ProviderBar {
-                    label: CLAUDE_BAR_LABELS[1],
+                    label: ANTIGRAVITY_BAR_LABELS[1],
                     percent: 0.0,
                     text: "",
                     accent: *antigravity_accent,
                     value_color: antigravity_value_color,
                 });
             }
-            if let Some((percent, text)) = argon_bar.as_ref() {
+            if let Some((percent, text)) = antigravity_bars.gemini.as_ref() {
                 bars.push(ProviderBar {
-                    label: ARGON_BAR_LABEL,
+                    label: ANTIGRAVITY_BAR_LABELS[2],
+                    percent: *percent,
+                    text,
+                    accent: *antigravity_accent,
+                    value_color: antigravity_value_color,
+                });
+            } else {
+                bars.push(ProviderBar {
+                    label: ANTIGRAVITY_BAR_LABELS[2],
+                    percent: 0.0,
+                    text: "",
+                    accent: *antigravity_accent,
+                    value_color: antigravity_value_color,
+                });
+            }
+            if let Some((percent, text)) = antigravity_bars.argon.as_ref() {
+                bars.push(ProviderBar {
+                    label: ANTIGRAVITY_BAR_LABELS[3],
                     percent: *percent,
                     text,
                     accent: *antigravity_accent,
                     value_color: antigravity_value_color,
                 });
             }
+            let tag = Some(match antigravity_bars.plan_label.as_deref() {
+                Some(plan) => format!("agi {plan}"),
+                None => "agi".to_string(),
+            });
             sections.push(ProviderSection {
                 mask: ANTIGRAVITY_LOGO_MASK,
                 tint: *antigravity_accent,
                 bars,
                 order: 3,
                 gap: sc(PROVIDER_GAP),
+                tag,
             });
         }
         if show_kimi {
@@ -2428,6 +2520,7 @@ fn paint_content(
                 bars,
                 order: 1,
                 gap: sc(4),
+                tag: None,
             });
         }
 
@@ -2443,7 +2536,9 @@ fn paint_content(
         }
 
         // Logged-in Claude account nickname, right-aligned in the free space of row 2.
-        if show_claude_code {
+        // Hidden when Antigravity is on that row so the "agi" plan label is not crowded
+        // by the Claude account nickname ("sarocha").
+        if show_claude_code && !show_antigravity {
             if let Some(nick) = claude_account_nick() {
                 let providers_w = provider_rows_width(
                     show_claude_code,
@@ -2670,6 +2765,11 @@ fn do_poll(send_hwnd: SendHwnd) {
             })
             .unwrap_or((true, false, false, false, false))
     };
+
+    if SHOW_XAI_GROK.load(Ordering::Relaxed) {
+        let result = poller::poll_xai_grok();
+        *XAI_GROK_DATA.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+    }
 
     match poller::poll(show_claude_code, show_codex, show_antigravity, show_kimi, show_grok) {
         Ok(data) => {
@@ -3329,6 +3429,7 @@ unsafe extern "system" fn wnd_proc(
             if !is_drag_handle_point(client_x, client_y) {
                 return LRESULT(0);
             }
+            hide_ring_tip();
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -3435,7 +3536,19 @@ unsafe extern "system" fn wnd_proc(
                         native_interop::move_window(hwnd_val, x, y, widget_width, widget_height);
                     }
                 }
+            } else if ring_layout_enabled() {
+                let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                handle_ring_hover(hwnd, client_x, client_y);
             }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            {
+                let mut tip = TIP.lock().unwrap_or_else(|p| p.into_inner());
+                tip.tracking = false;
+            }
+            hide_ring_tip();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -3482,6 +3595,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            hide_ring_tip();
             show_context_menu(hwnd);
             LRESULT(0)
         }
@@ -3677,6 +3791,13 @@ unsafe extern "system" fn wnd_proc(
                     } else {
                         let _ = KillTimer(hwnd, TIMER_SYSTEM);
                     }
+                    save_state_settings();
+                    position_at_taskbar();
+                    render_layered();
+                }
+                IDM_RING_LAYOUT => {
+                    RING_LAYOUT.store(!ring_layout_enabled(), Ordering::Relaxed);
+                    hide_ring_tip();
                     save_state_settings();
                     position_at_taskbar();
                     render_layered();
@@ -3954,6 +4075,19 @@ fn show_context_menu(hwnd: HWND) {
             system_stats_flags,
             IDM_SHOW_SYSTEM as usize,
             PCWSTR::from_raw(system_stats_str.as_ptr()),
+        );
+
+        let ring_layout_str = native_interop::wide_str("Compact rings");
+        let ring_layout_flags = if ring_layout_enabled() {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            ring_layout_flags,
+            IDM_RING_LAYOUT as usize,
+            PCWSTR::from_raw(ring_layout_str.as_ptr()),
         );
 
         let language_menu = CreatePopupMenu().unwrap();
@@ -4238,6 +4372,8 @@ struct ProviderSection<'a> {
     bars: Vec<ProviderBar<'a>>,
     order: i32,
     gap: i32,
+    /// Optional trailing label, e.g. "agi free" on the Antigravity row.
+    tag: Option<String>,
 }
 
 /// Draw one provider: its logo up front, then each bar prefixed with a text
@@ -4297,6 +4433,24 @@ fn draw_provider_section(
                 &bar.value_color,
             );
             cur += bar_track_width() + sc(BAR_RIGHT_MARGIN) + sc(TEXT_WIDTH);
+        }
+        if let Some(tag) = section.tag.as_deref() {
+            cur += sc(MODEL_RIGHT_MARGIN);
+            let _ = SetTextColor(hdc, COLORREF(label_color.to_colorref()));
+            let mut wide: Vec<u16> = tag.encode_utf16().collect();
+            let mut rect = RECT {
+                left: cur,
+                top: y,
+                right: cur + sc(AGI_ROW_LABEL_W),
+                bottom: y + seg_h,
+            };
+            let _ = DrawTextW(
+                hdc,
+                &mut wide,
+                &mut rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            cur += sc(AGI_ROW_LABEL_W);
         }
     }
     cur
@@ -4441,5 +4595,984 @@ fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
         let _ = FillRgn(hdc, rgn, brush);
         let _ = DeleteObject(rgn);
         let _ = DeleteObject(brush);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ring layout (`"layout": "rings"` in settings): one small progress ring per
+// provider with its logo inside, details in a hover tooltip. Keeps several
+// instances side by side on a single taskbar.
+// ---------------------------------------------------------------------------
+
+/// Set from settings at startup and by the "Compact rings" menu toggle.
+static RING_LAYOUT: AtomicBool = AtomicBool::new(false);
+
+fn ring_layout_enabled() -> bool {
+    RING_LAYOUT.load(Ordering::Relaxed)
+}
+
+/// `show_xai_grok` from settings (no menu toggle).
+static SHOW_XAI_GROK: AtomicBool = AtomicBool::new(false);
+/// Last Grok (xAI) poll; None until the first poll finishes.
+static XAI_GROK_DATA: Mutex<Option<Result<poller::XaiGrokUsage, String>>> = Mutex::new(None);
+
+fn xai_accent_color(is_dark: bool) -> Color {
+    if is_dark {
+        Color::from_hex("#E8E8E8")
+    } else {
+        Color::from_hex("#111111")
+    }
+}
+
+const RING_D: i32 = 28;
+const RING_GAP: i32 = 6;
+/// Extra space between the provider rings and the system rings.
+const RING_GROUP_GAP: i32 = 6;
+const RING_THICKNESS: f64 = 3.0;
+const RING_LOGO_SIZE: i32 = 14;
+/// CPU, RAM and SWAP rings; one ring per fixed disk follows them.
+const SYSTEM_FIXED_RINGS: usize = 3;
+
+/// CPU + RAM + SWAP + every fixed disk (up to `sysinfo::MAX_DISKS`); stable
+/// before the first sample so the width does not jump.
+fn system_ring_count() -> usize {
+    SYSTEM_FIXED_RINGS + system_disk_count()
+}
+const RING_WARN_PERCENT: f64 = 70.0;
+const RING_CRIT_PERCENT: f64 = 90.0;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+struct RingItem {
+    /// Logo drawn inside the ring; empty means `label` is drawn instead.
+    mask: &'static [u8],
+    label: String,
+    tint: Color,
+    /// Arc fill %: quota left for provider rings (`remaining`), used % for system rings.
+    percent: f64,
+    /// Pace marker (% of the window's time still left), drawn as a dark tick.
+    tick: Option<f64>,
+    /// Arc shows remaining quota (green high, red low) rather than used %.
+    remaining: bool,
+    /// Poll failed ("!"): gray ring with a red dot.
+    error: bool,
+    /// No value yet ("...", "--", "n/a"): track only.
+    inactive: bool,
+    system: bool,
+    tooltip: String,
+}
+
+/// Left edge (client x) of each ring.
+fn ring_slots(items: &[RingItem]) -> Vec<i32> {
+    let mut x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
+    let mut slots = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            x += sc(RING_GAP);
+            if item.system && !items[i - 1].system {
+                x += sc(RING_GROUP_GAP);
+            }
+        }
+        slots.push(x);
+        x += sc(RING_D);
+    }
+    slots
+}
+
+/// Must agree with `ring_slots` for the same counts.
+fn ring_layout_width(providers: usize, system: usize) -> i32 {
+    let n = (providers + system).max(1) as i32;
+    let mut w = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN) + sc(RING_D) * n + sc(RING_GAP) * (n - 1);
+    if providers > 0 && system > 0 {
+        w += sc(RING_GROUP_GAP);
+    }
+    w + sc(RIGHT_MARGIN)
+}
+
+fn ring_index_at(items: &[RingItem], x: i32, y: i32) -> Option<usize> {
+    if y < 0 || y >= sc(WIDGET_HEIGHT) {
+        return None;
+    }
+    let half_gap = sc(RING_GAP) / 2;
+    ring_slots(items)
+        .iter()
+        .position(|&left| x >= left - half_gap && x < left + sc(RING_D) + half_gap)
+}
+
+fn ring_level_color(percent: f64, is_dark: bool) -> Color {
+    let hex = if percent >= RING_CRIT_PERCENT {
+        if is_dark { "#F85149" } else { "#CF222E" }
+    } else if percent >= RING_WARN_PERCENT {
+        if is_dark { "#F0883E" } else { "#E07B00" }
+    } else if is_dark {
+        "#3FB950"
+    } else {
+        "#2DA44E"
+    };
+    Color::from_hex(hex)
+}
+
+/// Remaining-quota colours: green above 30% left, orange 10-30%, red below 10%.
+fn ring_remaining_color(remaining: f64, is_dark: bool) -> Color {
+    let used_equivalent = if remaining < 10.0 {
+        RING_CRIT_PERCENT
+    } else if remaining <= 30.0 {
+        RING_WARN_PERCENT
+    } else {
+        0.0
+    };
+    ring_level_color(used_equivalent, is_dark)
+}
+
+fn ring_track_color(is_dark: bool) -> Color {
+    if is_dark {
+        Color::from_hex("#4A4A4A")
+    } else {
+        Color::from_hex("#D0D0D0")
+    }
+}
+
+/// A usage text that carries a real value (not a placeholder or error).
+fn usage_text_has_value(text: &str) -> bool {
+    !matches!(text, "" | "--" | "..." | "!" | "n/a")
+}
+
+/// "78%·3d" -> "78% used · 22% left · resets in 3d"; placeholders become words.
+fn tip_value(text: &str, used: f64) -> String {
+    match text {
+        "!" => "error (poll failed)".to_string(),
+        "..." => "loading\u{2026}".to_string(),
+        "--" | "" => "n/a".to_string(),
+        "n/a" => "n/a".to_string(),
+        _ => {
+            let (pct, cd) = match text.split_once(['\u{00b7}', '~']) {
+                Some((pct, cd)) => (pct, Some(cd)),
+                None => (text.trim_end_matches('~'), None),
+            };
+            let left = (100.0 - used).clamp(0.0, 100.0);
+            let mut out = format!("{pct} used \u{00b7} {left:.0}% left");
+            match cd {
+                Some(cd) if cd.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+                    out.push_str(&format!(" \u{00b7} resets in {cd}"))
+                }
+                Some(cd) if !cd.is_empty() => out.push_str(&format!(" \u{00b7} resets {cd}")),
+                _ => {}
+            }
+            out
+        }
+    }
+}
+
+fn push_tip_line(lines: &mut Vec<String>, label: &str, text: &str, used: f64) {
+    if text != "--" {
+        lines.push(format!("{label}: {}", tip_value(text, used)));
+    }
+}
+
+const WEEK_SECS: f64 = 604_800.0;
+const SESSION_SECS: f64 = 18_000.0;
+
+/// Share of the window's time still to run (0..=1): the pace target for the
+/// remaining quota. None when the reset time is unknown.
+fn time_left_fraction(resets_at: Option<SystemTime>, window_secs: f64) -> Option<f64> {
+    let reset = resets_at?;
+    let left = reset
+        .duration_since(SystemTime::now())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    Some((left / window_secs).clamp(0.0, 1.0))
+}
+
+/// One usage window of a provider: used %, display text, reset time.
+type Window<'a> = (f64, &'a str, Option<SystemTime>);
+
+/// Provider ring, OpenBot style: the arc is the quota REMAINING in the weekly
+/// window (session/5h only when there is no weekly window) and the tick is the
+/// pace target, i.e. the share of the window's time still left.
+fn provider_ring(
+    mask: &'static [u8],
+    label: &'static str,
+    tint: Color,
+    session: Window,
+    weekly: Window,
+    mut lines: Vec<String>,
+) -> RingItem {
+    let ((used, main_text, resets_at), window_secs, window_label) = if weekly.1 != "--" {
+        (weekly, WEEK_SECS, "weekly")
+    } else {
+        (session, SESSION_SECS, "5h")
+    };
+    let has_value = usage_text_has_value(main_text);
+    let remaining = (100.0 - used).clamp(0.0, 100.0);
+    let mut pace = time_left_fraction(resets_at, window_secs).map(|f| f * 100.0);
+    // Quota windows that start on first use report no reset time while unused:
+    // the whole window is still ahead, so the pace target is a full ring.
+    let not_started = has_value && pace.is_none() && used <= 0.0;
+    if not_started {
+        pace = Some(100.0);
+        lines.push(format!(
+            "Pace ({window_label}): window not started \u{00b7} {remaining:.0}% left"
+        ));
+    } else if has_value {
+        if let Some(pace) = pace {
+            // A couple of points of slack so a fresh window doesn't read as over pace.
+            let verdict = if remaining + 2.0 >= pace {
+                "within pace"
+            } else {
+                "over pace (using faster than the clock)"
+            };
+            lines.push(format!(
+                "Pace ({window_label}): should be \u{2264} {pace:.0}% left now \u{00b7} {remaining:.0}% left, {verdict}"
+            ));
+        }
+    }
+    RingItem {
+        mask,
+        label: label.to_string(),
+        tint,
+        percent: remaining,
+        tick: pace.filter(|_| has_value),
+        remaining: true,
+        error: main_text == "!",
+        inactive: !has_value,
+        system: false,
+        tooltip: lines.join("\n"),
+    }
+}
+
+/// Snapshot of every ring to draw, in display order (same as the bar layout).
+fn current_ring_items() -> Vec<RingItem> {
+    // Gather outside the state lock: the nick lookup may call back into it.
+    let show_claude = lock_state().as_ref().map(|s| s.show_claude_code).unwrap_or(false);
+    let nick = if show_claude { claude_account_nick() } else { None };
+    let agi = ANTIGRAVITY_BARS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let system = sysinfo::latest();
+
+    let state = lock_state();
+    let Some(s) = state.as_ref() else {
+        return Vec::new();
+    };
+    let is_dark = s.is_dark;
+    let data = s.data.as_ref();
+    // Reset times of a provider's (session, weekly) windows from the last poll.
+    let resets = |usage: Option<&crate::models::UsageData>| {
+        (
+            usage.and_then(|u| u.session.resets_at),
+            usage.and_then(|u| u.weekly.resets_at),
+        )
+    };
+    let mut items: Vec<(i32, RingItem)> = Vec::new();
+
+    if s.show_claude_code {
+        let mut lines = vec![match nick.as_deref() {
+            Some(nick) => format!("Claude Code \u{00b7} {nick}"),
+            None => "Claude Code".to_string(),
+        }];
+        push_tip_line(&mut lines, "5h", &s.session_text, s.session_percent);
+        push_tip_line(&mut lines, "Wk", &s.weekly_text, s.weekly_percent);
+        if s.show_fable {
+            push_tip_line(&mut lines, "Fable Wk", &s.fable_weekly_text, s.fable_weekly_percent);
+        }
+        let (rs, rw) = resets(data.and_then(|d| d.claude_code.as_ref()));
+        items.push((
+            0,
+            provider_ring(
+                CLAUDE_LOGO_MASK,
+                "",
+                claude_accent_color(),
+                (s.session_percent, &s.session_text, rs),
+                (s.weekly_percent, &s.weekly_text, rw),
+                lines,
+            ),
+        ));
+    }
+    if s.show_kimi {
+        let mut lines = vec!["Kimi".to_string()];
+        push_tip_line(&mut lines, "5h", &s.kimi_session_text, s.kimi_session_percent);
+        push_tip_line(&mut lines, "Wk", &s.kimi_weekly_text, s.kimi_weekly_percent);
+        let (rs, rw) = resets(data.and_then(|d| d.kimi.as_ref()));
+        items.push((
+            1,
+            provider_ring(
+                KIMI_LOGO_MASK,
+                "",
+                kimi_accent_color(is_dark),
+                (s.kimi_session_percent, &s.kimi_session_text, rs),
+                (s.kimi_weekly_percent, &s.kimi_weekly_text, rw),
+                lines,
+            ),
+        ));
+    }
+    if s.show_codex {
+        let mut lines = vec!["Codex".to_string()];
+        push_tip_line(&mut lines, "5h", &s.codex_session_text, s.codex_session_percent);
+        push_tip_line(&mut lines, "Wk", &s.codex_weekly_text, s.codex_weekly_percent);
+        let (rs, rw) = resets(data.and_then(|d| d.codex.as_ref()));
+        items.push((
+            2,
+            provider_ring(
+                CODEX_LOGO_MASK,
+                "",
+                codex_accent_color(is_dark),
+                (s.codex_session_percent, &s.codex_session_text, rs),
+                (s.codex_weekly_percent, &s.codex_weekly_text, rw),
+                lines,
+            ),
+        ));
+    }
+    if s.show_grok {
+        // `grok` internally = the Cursor plan read through cursor-agent.
+        let mut lines = vec!["Cursor".to_string()];
+        push_tip_line(&mut lines, "Wk", &s.grok_text, s.grok_percent);
+        let (_, rw) = resets(data.and_then(|d| d.grok.as_ref()));
+        items.push((
+            2,
+            provider_ring(
+                CURSOR_LOGO_MASK,
+                "",
+                codex_accent_color(is_dark),
+                (0.0, "--", None),
+                (s.grok_percent, &s.grok_text, rw),
+                lines,
+            ),
+        ));
+    }
+    if SHOW_XAI_GROK.load(Ordering::Relaxed) {
+        let strings = s.language.strings();
+        let xai = XAI_GROK_DATA.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (percent, text, resets_at, tier, window_secs) = match &xai {
+            Some(Ok(usage)) => (
+                usage.section.percentage,
+                poller::format_line(&usage.section, strings),
+                usage.section.resets_at,
+                usage.tier.clone(),
+                usage.window_secs,
+            ),
+            Some(Err(_)) => (0.0, "!".to_string(), None, None, WEEK_SECS),
+            None => (0.0, "...".to_string(), None, None, WEEK_SECS),
+        };
+        let mut lines = vec![match tier.as_deref() {
+            Some(tier) => format!("Grok (xAI) \u{00b7} {tier}"),
+            None => "Grok (xAI)".to_string(),
+        }];
+        push_tip_line(&mut lines, "Wk credits", &text, percent);
+        if let Some(Err(reason)) = &xai {
+            lines.push(format!("Last poll: {reason}"));
+        }
+        let mut item = provider_ring(
+            XAI_GROK_LOGO_MASK,
+            "",
+            xai_accent_color(is_dark),
+            (0.0, "--", None),
+            (percent, &text, resets_at),
+            lines,
+        );
+        // The billing period need not be exactly a week: re-derive the tick.
+        if !item.inactive && !item.error {
+            if let Some(f) = time_left_fraction(resets_at, window_secs) {
+                item.tick = Some(f * 100.0);
+            }
+        }
+        items.push((2, item));
+    }
+    if s.show_antigravity {
+        let group = if poller::antigravity_claude_group() {
+            "Claude/GPT"
+        } else {
+            "Gemini"
+        };
+        let mut lines = vec![match agi.plan_label.as_deref() {
+            Some(plan) => format!("Antigravity \u{00b7} agi {plan}"),
+            None => "Antigravity".to_string(),
+        }];
+        push_tip_line(
+            &mut lines,
+            &format!("{group} 5h"),
+            &s.antigravity_session_text,
+            s.antigravity_session_percent,
+        );
+        push_tip_line(
+            &mut lines,
+            &format!("{group} Wk"),
+            &s.antigravity_weekly_text,
+            s.antigravity_weekly_percent,
+        );
+        if poller::antigravity_claude_group() {
+            if let Some((pct, text)) = agi.gemini.as_ref() {
+                push_tip_line(&mut lines, "Gemini 5h", text, *pct);
+            }
+        }
+        if let Some((pct, text)) = agi.argon.as_ref() {
+            push_tip_line(&mut lines, "Argon Wk", text, *pct);
+        }
+        let (rs, rw) = resets(data.and_then(|d| d.antigravity.as_ref()));
+        items.push((
+            3,
+            provider_ring(
+                ANTIGRAVITY_LOGO_MASK,
+                "",
+                antigravity_accent_color(),
+                (s.antigravity_session_percent, &s.antigravity_session_text, rs),
+                (s.antigravity_weekly_percent, &s.antigravity_weekly_text, rw),
+                lines,
+            ),
+        ));
+    }
+    // Same stable ordering as the bar layout.
+    items.sort_by_key(|(order, _)| *order);
+    let mut items: Vec<RingItem> = items.into_iter().map(|(_, item)| item).collect();
+
+    if s.show_system {
+        let tooltip = system_tooltip(system.as_ref());
+        let mut values: Vec<(String, Option<f64>)> = vec![
+            ("CPU".to_string(), system.as_ref().map(|st| st.cpu_percent)),
+            ("RAM".to_string(), system.as_ref().map(|st| st.ram_percent)),
+            ("SW".to_string(), system.as_ref().map(|st| st.swap_percent)),
+        ];
+        // One ring per fixed disk, labelled with its drive ("C:", "D:").
+        for i in 0..system_disk_count() {
+            match system.as_ref().and_then(|st| st.disks.get(i)) {
+                Some(disk) => values.push((disk.label.clone(), Some(disk.percent))),
+                None => values.push(("--".to_string(), None)),
+            }
+        }
+        for (label, value) in values {
+            items.push(RingItem {
+                mask: &[],
+                label,
+                tint: Color::from_hex(if is_dark { "#C8C8C8" } else { "#404040" }),
+                percent: value.unwrap_or(0.0),
+                tick: None,
+                remaining: false,
+                error: false,
+                inactive: value.is_none(),
+                system: true,
+                tooltip: tooltip.clone(),
+            });
+        }
+    }
+    items
+}
+
+fn system_tooltip(system: Option<&sysinfo::SystemStats>) -> String {
+    let Some(st) = system else {
+        return "System \u{00b7} waiting for first sample".to_string();
+    };
+    let mut lines = vec![
+        "System".to_string(),
+        format!("CPU: {:.0}%", st.cpu_percent),
+        format!("RAM: {:.0}%", st.ram_percent),
+        format!("SWAP (commit): {:.0}%", st.swap_percent),
+    ];
+    for disk in &st.disks {
+        lines.push(format!(
+            "{} {} GB ({:.0}%)",
+            disk.label,
+            sysinfo::format_disk(disk),
+            disk.percent
+        ));
+    }
+    lines.push(format!(
+        "Net: \u{2191}{}  \u{2193}{}",
+        sysinfo::format_rate(st.upload_bps),
+        sysinfo::format_rate(st.download_bps)
+    ));
+    lines.push(format!("IP: {}", st.ip));
+    lines.join("\n")
+}
+
+fn lerp_color(a: Color, b: Color, t: f64) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
+    Color::new(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b))
+}
+
+/// Paint the ring layout: drag handle on the left, then one ring per item.
+fn paint_rings(
+    hdc: HDC,
+    width: i32,
+    height: i32,
+    is_dark: bool,
+    bg: &Color,
+    text_color: &Color,
+    items: &[RingItem],
+) {
+    unsafe {
+        let client_rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let bg_brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
+        FillRect(hdc, &client_rect, bg_brush);
+        let _ = DeleteObject(bg_brush);
+
+        // Drag handle: same two-tone divider as the bar layout.
+        let divider_h = sc(25);
+        let divider_top = (height - divider_h) / 2;
+        let (div_left, div_right) = if is_dark {
+            ((80, 80, 80), (40, 40, 40))
+        } else {
+            ((160, 160, 160), (230, 230, 230))
+        };
+        for (color, left, right) in [(div_left, 0, sc(2)), (div_right, sc(2), sc(3))] {
+            let brush = CreateSolidBrush(COLORREF(native_interop::colorref(color.0, color.1, color.2)));
+            let rect = RECT {
+                left,
+                top: divider_top,
+                right,
+                bottom: divider_top + divider_h,
+            };
+            FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush);
+        }
+
+        let font_name = native_interop::wide_str("Segoe UI");
+        let font = CreateFontW(
+            sc(-11),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR::from_raw(font_name.as_ptr()),
+        );
+        // Word labels ("CPU", "RAM", "SW") need a smaller face to fit inside.
+        let small_font = CreateFontW(
+            sc(-8),
+            0,
+            0,
+            0,
+            FW_MEDIUM.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR::from_raw(font_name.as_ptr()),
+        );
+        let old_font = SelectObject(hdc, font);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        let d = sc(RING_D);
+        let top = (height - d) / 2;
+        for (item, left) in items.iter().zip(ring_slots(items)) {
+            draw_ring(hdc, left, top, d, item, bg, is_dark);
+            if !item.mask.is_empty() {
+                let logo = sc(RING_LOGO_SIZE);
+                draw_logo(
+                    hdc,
+                    left + (d - logo) / 2,
+                    top + (d - logo) / 2,
+                    logo,
+                    item.mask,
+                    &item.tint,
+                    bg,
+                );
+            } else {
+                let color = if item.system { *text_color } else { item.tint };
+                let _ = SetTextColor(hdc, COLORREF(color.to_colorref()));
+                SelectObject(
+                    hdc,
+                    if item.system && !item.label.ends_with(':') {
+                        small_font
+                    } else {
+                        font
+                    },
+                );
+                let mut wide: Vec<u16> = item.label.encode_utf16().collect();
+                let mut rect = RECT {
+                    left,
+                    top,
+                    right: left + d,
+                    bottom: top + d,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font);
+        let _ = DeleteObject(small_font);
+    }
+}
+
+/// Anti-aliased ring drawn per pixel (GDI arcs are aliased), blended over `bg`
+/// like `draw_logo`: track, coloured arc from 12 o'clock clockwise, optional
+/// weekly tick and error dot.
+fn draw_ring(hdc: HDC, x: i32, y: i32, d: i32, item: &RingItem, bg: &Color, is_dark: bool) {
+    let scale = CURRENT_DPI.load(Ordering::Relaxed) as f64 / 96.0;
+    let center = d as f64 / 2.0;
+    let r_out = center - 1.0 * scale;
+    let r_in = r_out - RING_THICKNESS * scale;
+    let r_mid = (r_in + r_out) / 2.0;
+    let track = ring_track_color(is_dark);
+    let arc = if item.remaining {
+        ring_remaining_color(item.percent, is_dark)
+    } else {
+        ring_level_color(item.percent, is_dark)
+    };
+    let arc_frac = if item.error || item.inactive {
+        0.0
+    } else {
+        item.percent.clamp(0.0, 100.0) / 100.0
+    };
+    let tick_color = if is_dark {
+        Color::from_hex("#F0F0F0")
+    } else {
+        Color::from_hex("#1F1F1F")
+    };
+    let tick = item
+        .tick
+        .filter(|_| !item.error && !item.inactive)
+        .map(|pct| {
+            let a = pct.clamp(0.0, 100.0) / 100.0 * std::f64::consts::TAU;
+            (a.sin(), -a.cos())
+        });
+    let tick_half_w = (1.6 * scale).max(1.0) / 2.0;
+    let dot_r = 3.5 * scale;
+    let dot_c = (center + r_mid * 0.72, center + r_mid * 0.72);
+    let dot_color = Color::from_hex(if is_dark { "#F85149" } else { "#CF222E" });
+    let full = std::f64::consts::TAU * r_mid;
+
+    for py in 0..d {
+        for px in 0..d {
+            let dx = px as f64 + 0.5 - center;
+            let dy = py as f64 + 0.5 - center;
+            let r = (dx * dx + dy * dy).sqrt();
+            let mut color = *bg;
+            let mut touched = false;
+
+            let cov = ((r - r_in).min(r_out - r) + 0.5).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                // Fraction of the way round, clockwise from 12 o'clock.
+                let mut frac = dx.atan2(-dy) / std::f64::consts::TAU;
+                if frac < 0.0 {
+                    frac += 1.0;
+                }
+                let m = if arc_frac >= 1.0 {
+                    1.0
+                } else if arc_frac <= 0.0 {
+                    0.0
+                } else {
+                    (0.5 + (arc_frac - frac) * full).clamp(0.0, 1.0)
+                };
+                color = lerp_color(*bg, lerp_color(track, arc, m), cov);
+                touched = true;
+            }
+            if let Some((ux, uy)) = tick {
+                let along = dx * ux + dy * uy;
+                let perp = (dx * uy - dy * ux).abs();
+                let t = (tick_half_w - perp + 0.5).clamp(0.0, 1.0)
+                    * (along - (r_in - 1.0 * scale) + 0.5).clamp(0.0, 1.0)
+                    * ((r_out + 1.0 * scale) - along + 0.5).clamp(0.0, 1.0);
+                if t > 0.0 {
+                    color = lerp_color(color, tick_color, t);
+                    touched = true;
+                }
+            }
+            if item.error {
+                let dd = ((px as f64 + 0.5 - dot_c.0).powi(2) + (py as f64 + 0.5 - dot_c.1).powi(2))
+                    .sqrt();
+                // Thin background halo so the dot reads against the ring.
+                let halo = (dot_r + 1.0 * scale - dd + 0.5).clamp(0.0, 1.0);
+                let t = (dot_r - dd + 0.5).clamp(0.0, 1.0);
+                if halo > 0.0 {
+                    color = lerp_color(lerp_color(color, *bg, halo), dot_color, t);
+                    touched = true;
+                }
+            }
+            if touched {
+                unsafe {
+                    let _ = SetPixelV(
+                        hdc,
+                        x + px,
+                        y + py,
+                        COLORREF(native_interop::colorref(color.r, color.g, color.b)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+// --- Hover tooltip ---------------------------------------------------------
+// An owner-drawn topmost popup (not a child of the taskbar) so it can float
+// above the taskbar. Click-through and never activated.
+
+struct TipState {
+    hwnd: isize,
+    hovered: Option<usize>,
+    tracking: bool,
+}
+
+static TIP: Mutex<TipState> = Mutex::new(TipState {
+    hwnd: 0,
+    hovered: None,
+    tracking: false,
+});
+static TIP_TEXT: Mutex<String> = Mutex::new(String::new());
+static TIP_DARK: AtomicBool = AtomicBool::new(true);
+const TIP_PAD: i32 = 8;
+
+fn tip_font() -> HFONT {
+    let font_name = native_interop::wide_str("Segoe UI");
+    unsafe {
+        CreateFontW(
+            sc(-12),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_TT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR::from_raw(font_name.as_ptr()),
+        )
+    }
+}
+
+fn tip_colors() -> (Color, Color, Color) {
+    // (background, border, text)
+    if TIP_DARK.load(Ordering::Relaxed) {
+        (
+            Color::from_hex("#2B2B2B"),
+            Color::from_hex("#555555"),
+            Color::from_hex("#F0F0F0"),
+        )
+    } else {
+        (
+            Color::from_hex("#FBFBFB"),
+            Color::from_hex("#C8C8C8"),
+            Color::from_hex("#1F1F1F"),
+        )
+    }
+}
+
+unsafe extern "system" fn tip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (bg, border, fg) = tip_colors();
+            let bg_brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
+            FillRect(hdc, &rc, bg_brush);
+            let _ = DeleteObject(bg_brush);
+            let border_brush = CreateSolidBrush(COLORREF(border.to_colorref()));
+            FrameRect(hdc, &rc, border_brush);
+            let _ = DeleteObject(border_brush);
+
+            let font = tip_font();
+            let old_font = SelectObject(hdc, font);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(fg.to_colorref()));
+            let text = TIP_TEXT.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut text_rc = RECT {
+                left: rc.left + sc(TIP_PAD),
+                top: rc.top + sc(TIP_PAD) / 2 + sc(1),
+                right: rc.right - sc(TIP_PAD),
+                bottom: rc.bottom - sc(TIP_PAD) / 2,
+            };
+            let _ = DrawTextW(hdc, &mut wide, &mut text_rc, DT_LEFT | DT_NOPREFIX);
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(font);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_tip_window() -> Option<HWND> {
+    let mut tip = TIP.lock().unwrap_or_else(|p| p.into_inner());
+    if tip.hwnd != 0 {
+        return Some(HWND(tip.hwnd as *mut _));
+    }
+    unsafe {
+        let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
+        let class_name = native_interop::wide_str("ClaudeCodeUsageMonitorTip");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tip_wnd_proc),
+            hInstance: HINSTANCE(hinstance.0),
+            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            HWND::default(),
+            HMENU::default(),
+            hinstance,
+            None,
+        )
+        .ok()?;
+        tip.hwnd = hwnd.0 as isize;
+        Some(hwnd)
+    }
+}
+
+/// Show (or move/update) the tooltip for ring `index` of the widget `hwnd`.
+fn show_ring_tip(widget: HWND, index: usize, items: &[RingItem]) {
+    let (Some(item), Some(&left)) = (items.get(index), ring_slots(items).get(index)) else {
+        hide_ring_tip();
+        return;
+    };
+    let Some(tip_hwnd) = ensure_tip_window() else {
+        return;
+    };
+    let is_dark = lock_state().as_ref().map(|s| s.is_dark).unwrap_or(true);
+    TIP_DARK.store(is_dark, Ordering::Relaxed);
+    *TIP_TEXT.lock().unwrap_or_else(|p| p.into_inner()) = item.tooltip.clone();
+
+    unsafe {
+        // Measure the text with the tooltip font.
+        let hdc = GetDC(tip_hwnd);
+        let font = tip_font();
+        let old_font = SelectObject(hdc, font);
+        let mut wide: Vec<u16> = item.tooltip.encode_utf16().collect();
+        let mut rc = RECT::default();
+        let _ = DrawTextW(hdc, &mut wide, &mut rc, DT_LEFT | DT_NOPREFIX | DT_CALCRECT);
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(font);
+        ReleaseDC(tip_hwnd, hdc);
+        let w = rc.right - rc.left + sc(TIP_PAD) * 2;
+        let h = rc.bottom - rc.top + sc(TIP_PAD) + sc(2);
+
+        let mut anchor = POINT {
+            x: left + sc(RING_D) / 2,
+            y: 0,
+        };
+        let _ = ClientToScreen(widget, &mut anchor);
+        let mut widget_rect = RECT::default();
+        let _ = GetWindowRect(widget, &mut widget_rect);
+        let monitor = MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT {
+                left: i32::MIN / 2,
+                top: i32::MIN / 2,
+                right: i32::MAX / 2,
+                bottom: i32::MAX / 2,
+            }
+        };
+        let mut y = widget_rect.top - h - sc(8);
+        if y < mon.top {
+            // Taskbar at the top of the screen: open downwards.
+            y = widget_rect.bottom + sc(8);
+        }
+        let x = (anchor.x - w / 2).clamp(mon.left + sc(4), (mon.right - w - sc(4)).max(mon.left));
+        let _ = SetWindowPos(
+            tip_hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = InvalidateRect(tip_hwnd, None, true);
+    }
+    TIP.lock().unwrap_or_else(|p| p.into_inner()).hovered = Some(index);
+}
+
+fn hide_ring_tip() {
+    let hwnd = {
+        let mut tip = TIP.lock().unwrap_or_else(|p| p.into_inner());
+        tip.hovered = None;
+        tip.hwnd
+    };
+    if hwnd != 0 {
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        }
+    }
+}
+
+fn handle_ring_hover(widget: HWND, x: i32, y: i32) {
+    let (tracking, hovered) = {
+        let tip = TIP.lock().unwrap_or_else(|p| p.into_inner());
+        (tip.tracking, tip.hovered)
+    };
+    if !tracking {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: widget,
+            dwHoverTime: 0,
+        };
+        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+            TIP.lock().unwrap_or_else(|p| p.into_inner()).tracking = true;
+        }
+    }
+    let items = current_ring_items();
+    match ring_index_at(&items, x, y) {
+        Some(index) if hovered != Some(index) => show_ring_tip(widget, index, &items),
+        Some(_) => {}
+        None if hovered.is_some() => hide_ring_tip(),
+        None => {}
+    }
+}
+
+/// Re-render an open tooltip's text (called after each widget repaint).
+fn refresh_ring_tip(widget: HWND) {
+    let hovered = TIP.lock().unwrap_or_else(|p| p.into_inner()).hovered;
+    let Some(index) = hovered else {
+        return;
+    };
+    if !ring_layout_enabled() {
+        hide_ring_tip();
+        return;
+    }
+    let items = current_ring_items();
+    let changed = items
+        .get(index)
+        .map(|item| *TIP_TEXT.lock().unwrap_or_else(|p| p.into_inner()) != item.tooltip)
+        .unwrap_or(true);
+    if changed {
+        show_ring_tip(widget, index, &items);
     }
 }
